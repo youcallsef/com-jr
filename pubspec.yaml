@@ -1,5 +1,5 @@
-name: comjr
-description: "متصفح عربي خفيف مع مانع إعلانات وقارئ وuserscripts."
+name: jostarika
+description: "Jostarika — مساعد ذكي بالصوت."
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -11,7 +11,6 @@ dependencies:
     sdk: flutter
   flutter_localizations:
     sdk: flutter
-  flutter_inappwebview: ^6.1.5
   shared_preferences: ^2.5.6
   http: ^1.7.0
   speech_to_text: ^7.5.0
