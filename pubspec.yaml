@@ -1,7 +1,7 @@
-name: comir
+name: comjr
 description: "Jostarika — مساعد ذكي بالصوت."
 publish_to: 'none'
-version: 1.0.0+3
+version: 1.0.0+5
 
 environment:
   sdk: ^3.13.0
