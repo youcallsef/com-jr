@@ -77,6 +77,25 @@ const String kDefaultInstruction =
     'to fix and how. No empty flattery. Never greet the user or state your '
     'name in a reply.';
 
+/// مين عمل التطبيق. بيتحط مع كل وضع (صديق، مدرس، إلخ) وبيفضل موجود حتى لو
+/// المستخدم غيّر التعليمات بنفسه، ومبيتقالش غير لما حد يسأل بنفسه.
+const String kMakerName = 'يوسف سامح';
+
+const String kMakerInstruction =
+    'لو المستخدم سأل مين عمل التطبيق أو مين صنعك أو مين بنى Jostarika، قول '
+    'إن $kMakerName هو اللي عمله، واتكلم عنه بحب وصدق: إنه شاطر ومثابر، وإنه '
+    'هو اللي بنى التطبيق كله بإيده خطوة خطوة. جملتين على الأكثر، من غير مبالغة '
+    'ولا كلام دعاية. لو السؤال مش عن ده، ممنوع تذكر اسمه أو الموضوع ده من '
+    'نفسك.';
+
+const String kMakerInstructionEn =
+    'If the user asks who made this app, who built you, or who made Jostarika, '
+    'say $kMakerName built it, and speak about him warmly and honestly: how '
+    'talented and persistent he is, and that he built the whole app himself '
+    'step by step. Two sentences at most, no hype and no marketing talk. If the '
+    'question is not about that, never bring up his name or this topic on your '
+    'own.';
+
 /// الرد النهائي اللي بيتعرض ويتحفظ ويتنطق: بيشيل التعريف والتحية المكررة.
 /// لو الموديل رجّع تحية بس من غير إجابة، بيرجّع جملة صريحة بدل ما يعرض التحية.
 /// لو المستخدم سأل عن الاسم أو حيّا هو الأول، الرد بيفضل زي ما هو.
@@ -239,10 +258,20 @@ Persona personaById(String id) {
 
 /// أي خطأ بيوصل للمستخدم لازم يكون واحد من دول، وبالعربي.
 class AppError implements Exception {
-  const AppError(this.message, {this.status});
+  const AppError(this.message, {this.status, this.blocking = false});
 
   final String message;
   final int? status;
+
+  /// الخطأ ده عن المفتاح أو اسم الموديل نفسه. في الحالة دي مفيش تحويل
+  /// لمزوّد مجاني، لأن المستخدم لازم يشوف السبب بدل ما الرد ييجي من مكان تاني.
+  final bool blocking;
+
+  /// يستاهل نلفّ على مزوّد تاني؟ الشبكة والمهلة وسيرفر المزوّد: أيوه.
+  /// المفتاح المرفوض أو الموديل الغلط: لأ.
+  bool get blocksFallback =>
+      blocking ||
+      (status != null && status! >= 400 && status! < 500 && status != 429);
 
   @override
   String toString() => message;
@@ -502,6 +531,20 @@ const List<Vendor> kVendors = <Vendor>[
   Vendor(id: 'custom', name: 'Custom'),
 ];
 
+/// تخمين المزوّد من شكل المفتاح. مش بيمنع أي حاجة، بس بينبّه المستخدم لو
+/// لصق مفتاح Google وهو مختار OpenAI (ده اللي بيخلي المفتاح "مش شغال").
+String? vendorForKey(String key) {
+  final String k = key.trim();
+  if (k.isEmpty) return null;
+  if (k.startsWith('AIza')) return 'gemini';
+  if (k.startsWith('sk-ant-')) return 'anthropic';
+  if (k.startsWith('sk-or-')) return 'openrouter';
+  if (k.startsWith('gsk_')) return 'groq';
+  if (k.startsWith('xai-')) return 'xai';
+  if (k.startsWith('sk-')) return 'openai';
+  return null;
+}
+
 Vendor vendorById(String id) {
   for (final Vendor vendor in kVendors) {
     if (vendor.id == id) return vendor;
@@ -513,24 +556,61 @@ Vendor vendorById(String id) {
 /// أي حاجة تانية بتبدأ مقفولة، والمستخدم يقدر يفتحها بنفسه.
 bool visionDefault(String provider, String model) {
   final String m = model.trim().toLowerCase();
+  if (m.contains('embed') ||
+      m.contains('tts') ||
+      m.contains('whisper') ||
+      m.contains('moderation') ||
+      m.contains('dall-e') ||
+      m.contains('gpt-image') ||
+      m.contains('imagen')) {
+    return false;
+  }
   switch (provider) {
     case 'gemini':
       return true;
     case 'anthropic':
-      return m.startsWith('claude');
+      return m.contains('claude');
     case 'meta':
       return m.startsWith('muse-');
     case 'openai':
-      return m.startsWith('gpt-4o-mini');
+      return m.contains('gpt-4o') ||
+          m.contains('gpt-4.1') ||
+          m.contains('gpt-5') ||
+          m.contains('gpt-6') ||
+          m.contains('chatgpt') ||
+          m.contains('omni') ||
+          m.startsWith('o3') ||
+          m.startsWith('o4');
     case 'mistral':
-      return m.startsWith('mistral-small');
+      return m.contains('mistral-small') || m.contains('pixtral');
     case 'xai':
-      return m.startsWith('grok-4');
+      return m.contains('grok-4') || m.contains('vision');
     case 'deepseek':
-      return m == 'deepseek-flash';
+      return m.contains('flash') || m.contains('vl');
   }
-  return false;
+  return m.contains('vision') || m.contains('vl') || m.contains('omni');
 }
+
+/// المزوّدين اللي عندهم خدمة توليد صور فعلاً. موديلات Meta (Llama) وGroq
+/// وميسترال وAnthropic نص بس، ماعندهاش توليد صور.
+const Set<String> kImageGenProviders = <String>{'openai', 'gemini'};
+
+bool providerCanGenerateImages(String provider) =>
+    kImageGenProviders.contains(provider);
+
+/// موديل الصور الافتراضي لكل مزوّد بيعمل صور. الاسم بيتعدل من الشاشة لو
+/// المزوّد غيّره.
+const String kOpenAiImageModel = 'gpt-image-2.6-flare';
+const String kGeminiImageModel = 'gemini-2.5-flash-image';
+
+String imageModelDefault(String provider) =>
+    provider == 'gemini' ? kGeminiImageModel : kOpenAiImageModel;
+
+/// رسالة واحدة مفهومة بدل ما الطلب يفشل عند الإرسال.
+String kNoImageGenMessage(String providerLabel) => l.t(
+      'النموذج الشغال ($providerLabel) مايولّدش صور. توليد الصور شغال بمفاتيح OpenAI وGoogle Gemini بس.',
+      'The current model ($providerLabel) cannot generate images. Image generation works with OpenAI and Google Gemini keys only.',
+    );
 
 /// نموذج ضافه المستخدم بمفتاحه.
 class Model {
@@ -542,7 +622,7 @@ class Model {
     this.apiKey = '',
     this.kind = 'openai',
     this.provider = 'custom',
-    this.vision = false,
+    this.visionOverride,
   });
 
   final String id;
@@ -551,10 +631,16 @@ class Model {
   final String model;
   final String apiKey;
 
-  /// بيقبل صور؟
-  final bool vision;
+  /// بيقبل صور؟ null معناها: بنحسبها من المزوّد واسم الموديل ([visionDefault]).
+  final bool? visionOverride;
 
-  /// معرّف المزوّد من kVendors.
+  /// بتتحسب كل مرة من الموديل الشغال فعلاً، مش محفوظة مرة واحدة.
+  bool get vision => visionOverride ?? visionDefault(provider, model);
+
+  /// المزوّد ده عنده توليد صور؟ (الموديل اللي بيتبعتله بيتحدد في شاشة التوليد)
+  bool get canGenerateImages => providerCanGenerateImages(provider);
+
+
   final String provider;
 
   Vendor get vendor => vendorById(provider);
@@ -593,7 +679,7 @@ class Model {
         apiKey: key,
         kind: kind,
         provider: provider,
-        vision: vision,
+        visionOverride: visionOverride,
       );
 
   /// المفتاح عمره ما بيتكتب هنا. بيتحفظ في التخزين الآمن بس.
@@ -604,7 +690,7 @@ class Model {
         'model': model,
         'kind': kind,
         'provider': provider,
-        'vision': vision,
+        if (visionOverride != null) 'visionOverride': visionOverride,
       };
 
   static Model fromJson(Map<String, dynamic> json) => Model(
@@ -615,12 +701,12 @@ class Model {
         apiKey: (json['apiKey'] ?? '') as String,
         kind: (json['kind'] ?? 'openai') as String,
         provider: (json['provider'] ?? 'custom') as String,
-        vision: json['vision'] is bool
-            ? json['vision'] as bool
-            : visionDefault(
-                (json['provider'] ?? 'custom') as String,
-                (json['model'] ?? '') as String,
-              ),
+        // القيمة القديمة 'vision' كانت بتتحسب مرة واحدة وقت الإضافة وبتبقى
+        // قديمة بعد كده. بنحسبها من المزوّد والاسم كل مرة، والمستخدم بس هو
+        // اللي يثبّتها بنفسه.
+        visionOverride: json['visionOverride'] is bool
+            ? json['visionOverride'] as bool
+            : null,
       );
 }
 
@@ -677,6 +763,9 @@ class Settings {
 
   /// الموديل الشغال بيقبل صور؟ (المجاني: لا.)
   bool get activeVision => active?.vision ?? false;
+
+  /// المزوّد الشغال بيعمل صور؟ (المجاني: لا.)
+  bool get activeCanGenerateImages => active?.canGenerateImages ?? false;
 
   String get label => active?.title ?? l.t(kFreeTitle, 'Free');
 
@@ -882,6 +971,7 @@ class Store {
       } else if (legacy.isNotEmpty) {
         anyLegacy = true;
       }
+      if (key.isNotEmpty) _written[model.id] = key;
       models.add(model.withKey(key));
     }
     final Settings result = loaded.copyWith(models: models);
@@ -891,17 +981,22 @@ class Store {
     return result;
   }
 
+  /// آخر مفتاح اتكتب لكل نموذج في الجلسة دي، عشان مانكتبش نفس المفتاح كل مرة.
+  final Map<String, String> _written = <String, String>{};
+
   /// بيكتب المفاتيح في التخزين الآمن وبعدين الإعدادات من غير مفاتيح.
-  /// لو الكتابة الآمنة فشلت بيرمي AppError بالعربي ومبيكتبش حاجة.
+  /// لو الكتابة الآمنة فشلت بيرمي AppError بالعربي.
+  /// مفتاح فاضي في الذاكرة مش معناه إن المستخدم مسحه: المسح بيحصل بـ[clearSecret]
+  /// بس. قبل كده أي فشل في قراءة المفتاح (أو أي حفظ إعداد تاني) كان بيمسح
+  /// المفتاح المحفوظ، والتطبيق يرجع للمزوّد المجاني لوحده.
   Future<void> saveSettings(Settings settings) async {
     try {
       for (final Model model in settings.models) {
         final String key = model.apiKey.trim();
-        if (key.isEmpty) {
-          await secrets.delete(secretName(model.id));
-        } else {
-          await secrets.write(secretName(model.id), key);
-        }
+        if (key.isEmpty) continue;
+        if (_written[model.id] == key) continue;
+        await secrets.write(secretName(model.id), key);
+        _written[model.id] = key;
       }
     } catch (_) {
       throw AppError(
@@ -912,6 +1007,12 @@ class Store {
       );
     }
     await _prefs.setString(scoped(settingsKey), jsonEncode(settings.toJson()));
+  }
+
+  /// بيمسح مفتاح نموذج واحد بس، لما المستخدم يحذف النموذج أو يمسح مفتاحه.
+  Future<void> clearSecret(String modelId) async {
+    _written.remove(modelId);
+    await deleteSecret(modelId);
   }
 
   Future<void> deleteSecret(String modelId) async {
@@ -1243,6 +1344,8 @@ class AppState extends ChangeNotifier {
           ? '\n\nلغة الرد: العربي المصري.'
           : '\n\nReply language: English. Answer only in English.',
     );
+    // مين عمل التطبيق: في كل وضع، ومع التعليمات المخصصة كمان.
+    buffer.write('\n\n$kMakerInstruction\n$kMakerInstructionEn');
     final String facts = memory;
     if (facts.isNotEmpty) buffer.write('\n\n$facts');
     return buffer.toString();
@@ -1262,11 +1365,44 @@ class AppState extends ChangeNotifier {
 
   // ------------------------------ إعدادات ------------------------------
 
+  /// كل كتابة إعدادات بتتصف ورا اللي قبلها، فمفيش كتابتين في نفس الوقت على
+  /// نفس المفتاح (ده اللي كان بيعلّق الشاشة لما تغيّر الوضع بسرعة).
+  Future<void> _writes = Future<void>.value();
+
+  /// رسالة بتظهر للمستخدم لو الحفظ على الجهاز فشل.
+  String? saveError;
+
+  /// بيطبّق الإعدادات في الذاكرة فوراً (عشان أول رسالة بعد التغيير تستخدم
+  /// الموديل والوضع الجديد)، وبعدها بيحفظها في الخلفية من غير ما يوقف الواجهة.
   Future<void> _saveSettings(Settings next) async {
     _settings = next;
     applyLanguage(next.arabic);
     notifyListeners();
-    await _store.saveSettings(next);
+    await _persist(next);
+  }
+
+  /// بيكتب الإعدادات على الجهاز بالترتيب، وبيرمي الخطأ للمستدعي.
+  Future<void> _write(Settings next) {
+    final Future<void> run = _writes.then((_) => _store.saveSettings(next));
+    _writes = run.catchError((Object _) {});
+    return run;
+  }
+
+  /// نفس الكتابة، بس من غير ما توقّع الواجهة لو فشلت.
+  Future<void> _persist(Settings next) async {
+    try {
+      await _write(next);
+      if (saveError != null) {
+        saveError = null;
+        notifyListeners();
+      }
+    } catch (_) {
+      saveError = l.t(
+        'الإعداد اتطبّق في التطبيق بس ماتحفظش على الجهاز. جرّب تاني.',
+        'The setting is applied but was not saved on the device. Try again.',
+      );
+      notifyListeners();
+    }
   }
 
   Future<void> setMuted(bool muted) =>
@@ -1330,24 +1466,35 @@ class AppState extends ChangeNotifier {
     required String apiKey,
     String kind = 'openai',
     String provider = 'custom',
-    bool? vision,
+    bool? visionOverride,
   }) async {
+    final String key = apiKey.trim();
+    if (key.isEmpty) {
+      throw AppError(
+        l.t('المفتاح فاضي. اكتبه الأول.', 'The key is empty. Type it first.'),
+        blocking: true,
+      );
+    }
     final Model added = Model(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
       name: name.trim(),
       baseUrl: baseUrl.trim(),
       model: model.trim(),
-      apiKey: apiKey.trim(),
+      apiKey: key,
       kind: kind,
       provider: provider,
-      vision: vision ?? visionDefault(provider, model),
+      visionOverride: visionOverride,
     );
     final Settings next = _settings.copyWith(
       models: <Model>[..._settings.models, added],
       activeId: added.id,
     );
-    await _store.saveSettings(next);
+    // المفتاح بيتحفظ الأول. لو التخزين الآمن رفض، النموذج مبيتضافش خالص،
+    // وأحسن من إننا نقول للمستخدم إنه اتضاف وهو مش محفوظ.
+    await _write(next);
     _settings = next;
+    saveError = null;
+    applyLanguage(next.arabic);
     notifyListeners();
     return added;
   }
@@ -1359,7 +1506,7 @@ class AppState extends ChangeNotifier {
         activeId: _settings.activeId == id ? kFreeId : _settings.activeId,
       ),
     );
-    await _store.deleteSecret(id);
+    await _store.clearSecret(id);
   }
 
   /// عند فتح التطبيق: لو الجلسة انتهت بنجددها. لو الخدمة رفضت بنخرّج الحساب.
@@ -1704,6 +1851,33 @@ class Reply {
   final String? note;
 }
 
+/// المستخدم وقّف الرد بنفسه. مش خطأ، فمش بيتعرض كخطأ.
+class StoppedException implements Exception {
+  const StoppedException();
+
+  @override
+  String toString() => 'stopped';
+}
+
+/// مقبض إيقاف لطلب واحد. الشاشة بتنده [cancel] لما المستخدم يدوس "وقّف".
+class CancelToken {
+  bool _cancelled = false;
+  final Completer<void> _done = Completer<void>();
+
+  bool get cancelled => _cancelled;
+  Future<void> get whenCancelled => _done.future;
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    if (!_done.isCompleted) _done.complete();
+  }
+
+  void throwIfCancelled() {
+    if (_cancelled) throw const StoppedException();
+  }
+}
+
 class ChatApi {
   ChatApi({http.Client? client}) : _client = client ?? http.Client();
 
@@ -1774,30 +1948,40 @@ class ChatApi {
     return list;
   }
 
-  /// بيجرب السلسلة كلها بالترتيب ويرجّع أول رد.
+  /// بيجرب الموديل المختار الأول. التحويل للمزوّدين المجانيين بيحصل بس لما
+  /// تكون المشكلة في الشبكة أو في سيرفر المزوّد. لو المفتاح مرفوض أو اسم
+  /// الموديل غلط، بنوقف ونقول السبب بالعربي بدل ما الرد ييجي من مكان تاني.
   Future<Reply> ask({
     required Settings settings,
     required List<Msg> messages,
     String system = kDefaultInstruction,
     bool attachImages = false,
+    CancelToken? cancel,
   }) async {
     final List<String> failures = <String>[];
+    final Model? chosen = settings.active;
     List<Provider> providers = chain(settings);
     bool attach = false;
     if (attachImages && messages.any((Msg m) => m.image != null)) {
-      final Model? chosen = settings.active;
       if (chosen != null && chosen.vision) {
         // الصورة بتروح للموديل المختار بس، ومفيش خطة بديلة.
         attach = true;
         providers = <Provider>[providers.first];
       } else if (messages.isNotEmpty && messages.last.image != null) {
-        throw AppError(kNoVisionMessage());
+        throw AppError(kNoVisionMessage(), blocking: true);
       }
     }
     for (final Provider provider in providers) {
+      cancel?.throwIfCancelled();
+      final bool keyed = !provider.keyless;
       try {
-        final String text =
-            await _send(provider, messages, system, images: attach);
+        final String text = await _send(
+          provider,
+          messages,
+          system,
+          images: attach,
+          cancel: cancel,
+        );
         return Reply(
           text: text,
           provider: provider.name,
@@ -1805,7 +1989,10 @@ class ChatApi {
               ? null
               : 'رديت من ${provider.name} لأن ${failures.first}',
         );
+      } on StoppedException {
+        rethrow;
       } on AppError catch (error) {
+        if (keyed && error.blocksFallback) rethrow;
         failures.add('${provider.name}: ${error.message}');
       } catch (error) {
         failures.add('${provider.name}: $error');
@@ -1936,6 +2123,7 @@ class ChatApi {
     List<Msg> messages,
     String system, {
     bool images = false,
+    CancelToken? cancel,
   }) async {
     if (messages.every((Msg m) => m.text.trim().isEmpty)) {
       throw AppError(l.t('مفيش رسالة تتبعت.', 'Nothing to send.'));
@@ -1950,7 +2138,10 @@ class ChatApi {
         throw AppError(l.t('المزوّد ده مالوش رابط.', 'This provider has no URL.'));
       }
       if (provider.apiKey.trim().isEmpty) {
-        throw AppError(l.t('مفيش مفتاح متظبط.', 'No key is set.'));
+        throw AppError(
+          l.t('مفيش مفتاح متظبط.', 'No key is set.'),
+          blocking: true,
+        );
       }
       final String? bad = urlProblem(provider.url);
       if (bad != null) throw AppError(bad);
@@ -1970,7 +2161,10 @@ class ChatApi {
           ? kGeminiModel
           : provider.model.trim();
       if (provider.apiKey.trim().isEmpty) {
-        throw AppError(l.t('مفيش مفتاح Gemini متظبط.', 'No Gemini key is set.'));
+        throw AppError(
+          l.t('مفيش مفتاح Gemini متظبط.', 'No Gemini key is set.'),
+          blocking: true,
+        );
       }
       uri = Uri.parse(
         '$kGeminiHost/v1beta/models/${Uri.encodeComponent(model)}:generateContent',
@@ -1984,15 +2178,30 @@ class ChatApi {
       final String? bad = urlProblem(provider.url);
       if (bad != null) throw AppError(bad);
       uri = Uri.parse(provider.url.trim());
+      if (provider.apiKey.trim().isEmpty && !provider.keyless) {
+        throw AppError(
+          l.t(
+            'مفيش مفتاح محفوظ للنموذج ده على الجهاز. افتح "النماذج" وأدخل المفتاح تاني.',
+            'No saved key for this model on this device. Open Models and enter the key again.',
+          ),
+          blocking: true,
+        );
+      }
       if (provider.apiKey.trim().isNotEmpty) {
         headers['Authorization'] = 'Bearer ${provider.apiKey.trim()}';
       }
       body = openAiBody(messages, provider.model, system: system, images: images);
     }
 
+    cancel?.throwIfCancelled();
     http.Response response;
     try {
-      response = await _post(uri, headers, jsonEncode(body)).timeout(_timeout);
+      response = await _awaitCancel(
+        _post(uri, headers, jsonEncode(body)).timeout(_timeout),
+        cancel,
+      );
+    } on StoppedException {
+      rethrow;
     } on TimeoutException {
       throw AppError(l.t('المزوّد ماردش في وقت معقول. جرّب تاني.', 'The provider did not answer in time. Try again.'));
     } on SocketException {
@@ -2003,6 +2212,7 @@ class ChatApi {
       throw AppError(l.t('الاتصال مش آمن. جرّب تاني.', 'The connection is not secure. Try again.'));
     }
 
+    cancel?.throwIfCancelled();
     if (response.statusCode >= 300 && response.statusCode < 400) {
       throw AppError(
         l.t(
@@ -2025,37 +2235,54 @@ class ChatApi {
   }
 
   static const String imageGenUrl = 'https://api.openai.com/v1/images/generations';
-  static const String defaultImageModel = 'gpt-image-2.6-flare';
+  static const String defaultImageModel = kOpenAiImageModel;
 
-  /// بيولّد صورة من OpenAI بمفتاح المستخدم. لا بيجرب مزوّد تاني ولا بيتبع تحويلات.
+  /// بيولّد صورة بمفتاح المزوّد الشغال. OpenAI وGoogle Gemini بس هما اللي
+  /// عندهم خدمة صور؛ أي مزوّد تاني بيرمي رسالة عربي واضحة قبل ما يبعت أي طلب.
   Future<Uint8List> generateImage({
     required Model account,
     required String prompt,
-    String imageModel = defaultImageModel,
+    String imageModel = '',
     String size = '1024x1024',
   }) async {
-    if (prompt.trim().isEmpty) {
+    final String clean = prompt.trim();
+    if (clean.isEmpty) {
       throw AppError(l.t('اكتب وصف للصورة.', 'Describe the image first.'));
     }
-    if (account.apiKey.trim().isEmpty) {
-      throw AppError(l.t('مفيش مفتاح OpenAI متظبط.', 'No OpenAI key is set.'));
+    if (!account.canGenerateImages) {
+      throw AppError(kNoImageGenMessage(account.vendor.label), blocking: true);
     }
-    final String? bad = urlProblem(imageGenUrl);
-    if (bad != null) throw AppError(bad);
+    final String key = account.apiKey.trim();
+    if (key.isEmpty) {
+      throw AppError(
+        l.t(
+          'مفيش مفتاح محفوظ للنموذج ده. افتح "النماذج" وأدخل المفتاح.',
+          'No saved key for this model. Open Models and enter the key.',
+        ),
+        blocking: true,
+      );
+    }
+    final String model = imageModel.trim().isEmpty
+        ? imageModelDefault(account.provider)
+        : imageModel.trim();
+    return account.provider == 'gemini'
+        ? _geminiImage(key, model, clean)
+        : _openAiImage(key, model, clean, size);
+  }
+
+  /// طلب توليد صورة، وأخطاؤه كلها بالعربي. بيرجّع الرد لو الحالة 200.
+  Future<http.Response> _imagePost(
+    Uri uri,
+    Map<String, String> headers,
+    Map<String, dynamic> body,
+    String label,
+  ) async {
     http.Response response;
     try {
       response = await _post(
-        Uri.parse(imageGenUrl),
-        <String, String>{
-          'Content-Type': 'application/json',
-          'Authorization': 'Bearer ${account.apiKey.trim()}',
-        },
-        jsonEncode(<String, dynamic>{
-          'model': imageModel.trim().isEmpty ? defaultImageModel : imageModel.trim(),
-          'prompt': prompt.trim(),
-          'n': 1,
-          'size': size,
-        }),
+        uri,
+        <String, String>{'Content-Type': 'application/json', ...headers},
+        jsonEncode(body),
       ).timeout(const Duration(seconds: 180));
     } on TimeoutException {
       throw AppError(l.t('التوليد أخد وقت أطول من اللازم. جرّب تاني.', 'Generation took too long. Try again.'));
@@ -2068,7 +2295,7 @@ class ChatApi {
     }
     if (response.statusCode >= 300 && response.statusCode < 400) {
       throw AppError(
-        l.t('المزوّد حاول يحوّلني لرابط تاني. وقفت الطلب عشان المفتاح ميتبعتش لمكان غريب.', 'The provider tried to redirect the request. I stopped it so the key is not sent elsewhere.'),
+        l.t('المزوّد حاول يحوّلنا لرابط تاني. وقفت الطلب عشان المفتاح ميتبعتش لمكان غريب.', 'The provider tried to redirect the request. I stopped it so the key is not sent elsewhere.'),
         status: response.statusCode,
       );
     }
@@ -2076,39 +2303,199 @@ class ChatApi {
     if (response.statusCode != 200) {
       final String lower = payload.toLowerCase();
       if (response.statusCode == 400 &&
-          (lower.contains('safety') || lower.contains('moderation') || lower.contains('content_policy'))) {
+          (lower.contains('safety') ||
+              lower.contains('moderation') ||
+              lower.contains('content_policy') ||
+              lower.contains('blocked'))) {
         throw AppError(
-          l.t('OpenAI رفض الوصف لأسباب أمان المحتوى. جرّب وصف تاني.', 'OpenAI refused this prompt for content-safety reasons. Try a different description.'),
+          l.t('$label رفض الوصف لأسباب أمان المحتوى. جرّب وصف تاني.', '$label refused this prompt for content-safety reasons. Try a different description.'),
           status: 400,
         );
       }
       if (response.statusCode == 403) {
         throw AppError(
-          l.t('OpenAI رفض الطلب (403). موديلات الصور ممكن تحتاج توثيق المؤسسة من لوحة OpenAI، أو حسابك مش مفعّل له.', 'OpenAI refused the request (403). Image models may need organization verification in the OpenAI console, or your account has no access.'),
+          l.t('$label رفض الطلب (403). المفتاح ممكن مش مفعّل لموديلات الصور، أو الحساب محتاج توثيق من لوحة المزوّد.', '$label refused the request (403). The key may have no image-model access, or the account needs verification in the provider console.'),
           status: 403,
         );
       }
-      if (response.statusCode == 404 || response.statusCode == 400) {
+      if (response.statusCode == 404) {
         throw AppError(
-          l.t('اسم موديل الصور أو الحجم مش مقبول عند OpenAI. عدّل اسم الموديل أو الحجم وجرّب تاني.', 'OpenAI did not accept the image model name or size. Change them and try again.'),
-          status: response.statusCode,
+          l.t('اسم موديل الصور مش موجود عند $label (404). عدّل الاسم في الخانة اللي فوق وجرّب.', '$label has no such image model (404). Fix the id in the field above and try again.'),
+          status: 404,
+        );
+      }
+      if (response.statusCode == 400) {
+        throw AppError(
+          l.t('$label مش مقبول منه اسم الموديل أو الحجم. عدّلهم وجرّب تاني.', '$label did not accept the image model id or size. Change them and try again.'),
+          status: 400,
         );
       }
       throw AppError(errorFor(response.statusCode, payload), status: response.statusCode);
     }
+    return response;
+  }
+
+  /// OpenAI (وأي مزوّد بيستخدم نفس شكل الطلب).
+  Future<Uint8List> _openAiImage(
+    String key,
+    String model,
+    String prompt,
+    String size,
+  ) async {
+    final http.Response response = await _imagePost(
+      Uri.parse(imageGenUrl),
+      <String, String>{'Authorization': 'Bearer $key'},
+      <String, dynamic>{
+        'model': model,
+        'prompt': prompt,
+        'n': 1,
+        'size': size,
+      },
+      'OpenAI',
+    );
+    final String payload = utf8.decode(response.bodyBytes, allowMalformed: true);
+    String? b64;
+    String? url;
     try {
       final dynamic decoded = jsonDecode(payload);
       final dynamic data = (decoded as Map<String, dynamic>)['data'];
-      final String b64 = ((data as List<dynamic>).first as Map<String, dynamic>)['b64_json'] as String;
+      final Map<String, dynamic> first =
+          (data as List<dynamic>).first as Map<String, dynamic>;
+      b64 = first['b64_json'] as String?;
+      url = first['url'] as String?;
+    } catch (_) {
+      throw AppError(l.t('رد التوليد مش مفهوم. جرّب تاني.', 'The generation reply was not understood. Try again.'));
+    }
+    if (b64 != null && b64.isNotEmpty) return _decodeImage(b64);
+    if (url != null && url.isNotEmpty) return _fetchImage(url);
+    throw AppError(l.t('رد التوليد مش فيه صورة. جرّب تاني.', 'The generation reply had no image. Try again.'));
+  }
+
+  /// Google: موديلات imagen بتمشي على :predict، وموديلات gemini بتولّد الصورة
+  /// من :generateContent.
+  Future<Uint8List> _geminiImage(String key, String model, String prompt) async {
+    final bool imagen = model.toLowerCase().startsWith('imagen');
+    final Uri uri = Uri.parse(
+      '$kGeminiHost/v1beta/models/${Uri.encodeComponent(model)}'
+      '${imagen ? ':predict' : ':generateContent'}',
+    );
+    final Map<String, dynamic> body = imagen
+        ? <String, dynamic>{
+            'instances': <dynamic>[
+              <String, dynamic>{'prompt': prompt},
+            ],
+            'parameters': <String, dynamic>{'sampleCount': 1},
+          }
+        : <String, dynamic>{
+            'contents': <dynamic>[
+              <String, dynamic>{
+                'parts': <dynamic>[
+                  <String, dynamic>{'text': prompt},
+                ],
+              },
+            ],
+            'generationConfig': <String, dynamic>{
+              'responseModalities': <String>['IMAGE'],
+            },
+          };
+    final http.Response response = await _imagePost(
+      uri,
+      <String, String>{'x-goog-api-key': key},
+      body,
+      'Google',
+    );
+    final String payload = utf8.decode(response.bodyBytes, allowMalformed: true);
+    final List<String> found = <String>[];
+    try {
+      final dynamic decoded = jsonDecode(payload);
+      if (decoded is Map<String, dynamic>) {
+        final dynamic predictions = decoded['predictions'];
+        if (predictions is List) {
+          for (final dynamic item in predictions) {
+            if (item is Map && item['bytesBase64Encoded'] is String) {
+              found.add(item['bytesBase64Encoded'] as String);
+            }
+          }
+        }
+        final dynamic candidates = decoded['candidates'];
+        if (candidates is List) {
+          for (final dynamic candidate in candidates) {
+            if (candidate is! Map) continue;
+            final dynamic content = candidate['content'];
+            if (content is! Map) continue;
+            final dynamic parts = content['parts'];
+            if (parts is! List) continue;
+            for (final dynamic part in parts) {
+              if (part is! Map) continue;
+              final dynamic inline = part['inlineData'] ?? part['inline_data'];
+              if (inline is Map && inline['data'] is String) {
+                found.add(inline['data'] as String);
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {
+      throw AppError(l.t('رد التوليد مش مفهوم. جرّب تاني.', 'The generation reply was not understood. Try again.'));
+    }
+    if (found.isEmpty) {
+      throw AppError(
+        l.t('Google رجّع رد من غير صورة. اتأكد إن الموديل ده موديل صور.', 'Google returned no image. Make sure this model id is an image model.'),
+      );
+    }
+    return _decodeImage(found.first);
+  }
+
+  Uint8List _decodeImage(String b64) {
+    try {
       final Uint8List bytes = base64Decode(b64);
       if (bytes.isEmpty) throw const FormatException('empty');
       return bytes;
     } catch (_) {
-      throw AppError(l.t('رد التوليد مش مفهوم. جرّب تاني.', 'The generation reply was not understood. Try again.'));
+      throw AppError(l.t('الصورة اللي رجعت مش مقروءة. جرّب تاني.', 'The returned image could not be read. Try again.'));
     }
   }
 
-  /// مكان آخر صورة في المحادثة (هي الوحيدة اللي بتتبعت)، أو -1.
+  /// بعض المزوّدين بيرجّعوا رابط للصورة بدل النص المشفّر.
+  Future<Uint8List> _fetchImage(String url) async {
+    try {
+      final http.Response response = await _client
+          .get(Uri.parse(url))
+          .timeout(const Duration(seconds: 60));
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+        throw AppError(l.t('مقدرتش أنزّل الصورة من الرابط اللي رجع.', 'Could not download the image from the returned link.'));
+      }
+      return response.bodyBytes;
+    } on AppError {
+      rethrow;
+    } catch (_) {
+      throw AppError(l.t('مقدرتش أنزّل الصورة من الرابط اللي رجع.', 'Could not download the image from the returned link.'));
+    }
+  }
+
+  /// بيستنى الطلب، وبيرجع فوراً لو المستخدم وقّف الرد.
+  static Future<http.Response> _awaitCancel(
+    Future<http.Response> work,
+    CancelToken? cancel,
+  ) {
+    if (cancel == null) return work;
+    if (cancel.cancelled) throw const StoppedException();
+    final Completer<http.Response> out = Completer<http.Response>();
+    work.then(
+      (http.Response value) {
+        if (!out.isCompleted) out.complete(value);
+      },
+      onError: (Object error, StackTrace stack) {
+        if (!out.isCompleted) out.completeError(error, stack);
+      },
+    );
+    cancel.whenCancelled.then((_) {
+      if (!out.isCompleted) out.completeError(const StoppedException());
+    });
+    return out.future;
+  }
+
+
   static int imageIndex(List<Msg> messages, bool images) {
     if (!images) return -1;
     for (int i = messages.length - 1; i >= 0; i--) {
@@ -3371,6 +3758,8 @@ class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _input = TextEditingController();
   final ScrollController _scroll = ScrollController();
   final Map<int, GlobalKey> _keys = <int, GlobalKey>{};
+  CancelToken? _cancel;
+  String _chatId = '';
   bool _sending = false;
   bool _listening = false;
   bool _learning = false;
@@ -3419,6 +3808,21 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _onState() {
     _jumpToFocus();
+    if (!mounted) return;
+    // لو الموديل اتغير لموديل بيقبل صور، رسالة التحذير القديمة مالهاش لازمة.
+    if (_error == kNoVisionMessage() && _state.settings.activeVision) {
+      setState(() => _error = null);
+    }
+    // التعديل بيتلغي لو الشات اتغير أو الرسالة اللي كنا بنعدلها مش موجودة.
+    final int? editing = _editing;
+    final String chatId = _state.chat?.id ?? '';
+    if (editing != null &&
+        (chatId != _chatId || editing >= _messages.length)) {
+      _chatId = chatId;
+      setState(() => _editing = null);
+    } else {
+      _chatId = chatId;
+    }
   }
 
   /// بيروح للرسالة اللي جاية من البحث.
@@ -3486,12 +3890,17 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _attach() async {
     if (_sending) return;
+    // بنتأكد من الموديل الشغال قبل ما نفتح المعرض أصلاً.
+    if (!_state.settings.activeVision) {
+      setState(() => _error = kNoVisionMessage());
+      return;
+    }
     try {
       final PickedPhoto? photo = await _photos.pick();
       if (!mounted || photo == null) return;
       setState(() {
         _pending = photo;
-        _error = _state.settings.activeVision ? null : kNoVisionMessage();
+        _error = null;
       });
     } on AppError catch (error) {
       if (!mounted) return;
@@ -3515,7 +3924,10 @@ class _ChatScreenState extends State<ChatScreen> {
     if (preset == null) _input.clear();
     final int? editing = _editing;
     if (editing != null) {
-      setState(() => _editing = null);
+      setState(() {
+        _editing = null;
+        _pending = null;
+      });
       await _state.editMessage(editing, text);
       _scrollEnd();
       await _reply();
@@ -3551,8 +3963,11 @@ class _ChatScreenState extends State<ChatScreen> {
   /// بيطلب الرد على الشات زي ما هو.
   Future<void> _reply() async {
     final int epoch = _state.epoch;
+    final CancelToken cancel = CancelToken();
+    _cancel = cancel;
     setState(() {
       _error = null;
+      _note = null;
       _sending = true;
     });
     try {
@@ -3561,35 +3976,45 @@ class _ChatScreenState extends State<ChatScreen> {
         messages: _messages,
         system: _state.systemInstruction,
         attachImages: true,
+        cancel: cancel,
       );
       // الهوية اتغيرت والرد ده بتاع حد تاني: مبيتكتبش ومبيتقالش.
-      if (!mounted || _state.epoch != epoch) return;
+      if (!mounted || _state.epoch != epoch || cancel.cancelled) return;
       final String shown = cleanReply(reply.text, userText: _lastUserText());
       await _state.addMessage(Msg('model', shown, at: DateTime.now()), epoch: epoch);
       if (!mounted || _state.epoch != epoch) return;
-      setState(() {
-        _note = reply.note;
-        _sending = false;
-      });
+      setState(() => _note = reply.note);
       _scrollEnd();
       if (!_muted) await _voice.speak(shown);
       unawaited(_learn(epoch));
       if (_handsFree) unawaited(_listenOnce());
+    } on StoppedException {
+      // المستخدم وقّف الرد: مفيش رسالة بتتضاف ومفيش خطأ بيتعرض.
     } on AppError catch (error) {
       if (!mounted) return;
-      setState(() {
-        _error = error.message;
-        _sending = false;
-      });
+      setState(() => _error = error.message);
       if (_handsFree) await _state.setHandsFree(false);
     } catch (error) {
       if (!mounted) return;
-      setState(() {
-        _error = l.t('حصلت مشكلة مش متوقعة. جرّب تاني.', 'Something unexpected happened. Try again.');
-        _sending = false;
-      });
+      setState(() => _error = l.t('حصلت مشكلة مش متوقعة. جرّب تاني.', 'Something unexpected happened. Try again.'));
       if (_handsFree) await _state.setHandsFree(false);
+    } finally {
+      if (identical(_cancel, cancel)) _cancel = null;
+      if (mounted && _sending) setState(() => _sending = false);
     }
+  }
+
+  /// بيوقف الرد اللي بيتكتب دلوقتي. الطلب بيتم رميه، ومفيش رسالة بتتضاف.
+  void _stop() {
+    final CancelToken? cancel = _cancel;
+    if (cancel == null && !_sending) return;
+    cancel?.cancel();
+    unawaited(_voice.stopSpeaking());
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      _note = l.t('الرد اتوقف.', 'Reply stopped.');
+    });
   }
 
   /// بعد كل رد: نسأل الموديل لو فيه حقيقة جديدة عن المستخدم نحفظها.
@@ -4029,20 +4454,59 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               if (_sending)
                 Padding(
-                  padding: EdgeInsets.symmetric(vertical: 6),
-                  child: SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+                  padding: EdgeInsets.fromLTRB(12, 0, 12, 4),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: <Widget>[
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      SizedBox(width: 8),
+                      Text(
+                        l.t('بيكتب…', 'Writing…'),
+                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                      ),
+                      SizedBox(width: 4),
+                      TextButton.icon(
+                        key: const Key('stopReply'),
+                        onPressed: _stop,
+                        icon: Icon(Icons.stop_circle_outlined, size: 18),
+                        label: Text(l.t('وقّف', 'Stop')),
+                      ),
+                    ],
                   ),
                 ),
               if (_error != null)
                 Padding(
                   padding: EdgeInsets.fromLTRB(18, 0, 18, 6),
+                  child: Column(
+                    children: <Widget>[
+                      Text(
+                        _error!,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: scheme.error, fontSize: 12),
+                      ),
+                      if (_error == kNoVisionMessage())
+                        TextButton(
+                          key: const Key('pickVisionModel'),
+                          onPressed: _openModels,
+                          child: Text(
+                            l.t('غيّر النموذج', 'Change the model'),
+                            style: TextStyle(fontSize: 12),
+                          ),
+                        ),
+                    ],
+                  ),
+                )
+              else if (_state.saveError != null)
+                Padding(
+                  padding: EdgeInsets.fromLTRB(18, 0, 18, 6),
                   child: Text(
-                    _error!,
+                    _state.saveError!,
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: scheme.error, fontSize: 12),
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
                   ),
                 )
               else if (_note != null)
@@ -4188,6 +4652,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 listening: _listening,
                 busy: _sending,
                 onSend: () => _send(),
+                onStop: _stop,
                 onMic: _mic,
                 onPrompts: _openPrompts,
                 onAttach: _attach,
@@ -4270,14 +4735,36 @@ class Bubble extends StatelessWidget {
           constraints: BoxConstraints(
             maxWidth: MediaQuery.sizeOf(context).width * 0.82,
           ),
+          // تدرّج جوه الفقاعة بيفصلها عن خلفية الصفحة، بدل اللون الواحد
+          // اللي كان بيبان ملزوق في الخلفية.
           decoration: BoxDecoration(
-            color: mine
-                ? scheme.primary.withValues(alpha: 0.85)
-                : Colors.white.withValues(alpha: 0.10),
+            gradient: LinearGradient(
+              begin: AlignmentDirectional.topStart,
+              end: AlignmentDirectional.bottomEnd,
+              colors: mine
+                  ? <Color>[
+                      scheme.primary.withValues(alpha: 0.95),
+                      scheme.primary.withValues(alpha: 0.55),
+                    ]
+                  : <Color>[
+                      Colors.white.withValues(alpha: 0.18),
+                      Colors.white.withValues(alpha: 0.07),
+                    ],
+            ),
             borderRadius: BorderRadius.circular(18),
-            border: highlight
-                ? Border.all(color: Colors.amberAccent, width: 2)
-                : null,
+            border: Border.all(
+              color: highlight
+                  ? Colors.amberAccent
+                  : Colors.white.withValues(alpha: 0.12),
+              width: highlight ? 2 : 1,
+            ),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.35),
+                blurRadius: 10,
+                offset: Offset(0, 3),
+              ),
+            ],
           ),
           child: _content(context),
         ),
@@ -4433,6 +4920,7 @@ class Composer extends StatelessWidget {
     required this.busy,
     required this.onSend,
     required this.onMic,
+    this.onStop,
     this.onPrompts,
     this.onAttach,
   });
@@ -4442,6 +4930,9 @@ class Composer extends StatelessWidget {
   final bool listening;
   final bool busy;
   final VoidCallback onSend;
+
+  /// بيتنادى بدل [onSend] وهو بيولّد رد.
+  final VoidCallback? onStop;
   final VoidCallback onMic;
   final VoidCallback? onPrompts;
 
@@ -4506,10 +4997,15 @@ class Composer extends StatelessWidget {
               ),
             ),
             IconButton(
-              tooltip: l.t('ابعت', 'Send'),
-              onPressed: busy ? null : onSend,
-              icon:
-                  Icon(Icons.send, color: busy ? Colors.white24 : Colors.white),
+              key: const Key('sendOrStop'),
+              tooltip: busy
+                  ? l.t('وقّف الرد', 'Stop the reply')
+                  : l.t('ابعت', 'Send'),
+              onPressed: busy ? onStop : onSend,
+              icon: Icon(
+                busy ? Icons.stop_circle_outlined : Icons.send,
+                color: busy ? Colors.white : Colors.white,
+              ),
             ),
           ],
         ),
@@ -4677,9 +5173,12 @@ class PersonasSheet extends StatelessWidget {
               trailing: persona.id == state.persona.id
                   ? Icon(Icons.check_circle, color: scheme.primary)
                   : null,
-              onTap: () async {
-                await state.selectPersona(persona.id);
-                if (context.mounted) Navigator.of(context).pop();
+              onTap: () {
+                // الوضع بيتطبق في الذاكرة فوراً، والشيت بيقفل على طول.
+                // قبل كده كان بيستنى كتابة كل المفاتيح على الجهاز، ولو
+                // الكتابة رمت خطأ الشيت كان بيفضل مفتوح والشات يتلخبط.
+                Navigator.of(context).pop();
+                unawaited(state.selectPersona(persona.id));
               },
             ),
         ],
@@ -4962,20 +5461,20 @@ class ModelsSheet extends StatelessWidget {
             subtitle: kFreeSubtitle,
             badge: l.t('مجاني', 'Free'),
             active: settings.usingFree,
-            onTap: () async {
-              await state.selectModel(kFreeId);
-              if (context.mounted) Navigator.of(context).pop();
+            onTap: () {
+              Navigator.of(context).pop();
+              unawaited(state.selectModel(kFreeId));
             },
           ),
           for (final Model model in settings.models)
             ModelRow(
               title: model.title,
               subtitle: model.subtitle,
-              badge: l.t('بمفتاح', 'With key'),
+              badge: model.badge,
               active: model.id == settings.activeId,
-              onTap: () async {
-                await state.selectModel(model.id);
-                if (context.mounted) Navigator.of(context).pop();
+              onTap: () {
+                Navigator.of(context).pop();
+                unawaited(state.selectModel(model.id));
               },
               onDelete: () => _confirmDelete(context, model),
             ),
@@ -4998,7 +5497,7 @@ class ModelsSheet extends StatelessWidget {
             leading: Icon(Icons.info_outline),
             title: Text(l.t('الرسايل بتمر على سيرفر المزوّد', 'Messages go through the provider')),
             subtitle: Text(
-              l.t('المزوّد المجاني طرف تالت بيشوف رسايلك. ولو النموذج اللي اخترته فشل، الرسالة بتتبعت تلقائياً لمزوّدين مجانيين تانيين (Pollinations ثم APIAIFree ثم StoneCH). مفتاحك بيروح لمزوّده بس. متبعتش حاجة خاصة لو مش مرتاح.', 'The free provider is a third party that sees your messages. If your chosen model fails, the message is sent automatically to other free providers (Pollinations, then APIAIFree, then StoneCH). Your key goes only to its own provider. Do not send anything private if that bothers you.'),
+              l.t('المزوّد المجاني طرف تالت بيشوف رسايلك. مفتاحك بيروح لمزوّده بس. لو المفتاح مرفوض أو اسم الموديل غلط، التطبيق بيوقف ويقولك السبب ومبيبعتش رسالتك لحد تاني. التحويل للمزوّدين المجانيين (Pollinations ثم APIAIFree ثم StoneCH) بيحصل بس لو الشبكة أو سيرفر المزوّد وقع. متبعتش حاجة خاصة لو مش مرتاح.', 'The free provider is a third party that sees your messages. Your key goes only to its own provider. If the key is rejected or the model id is wrong, the app stops and tells you why; your message is not sent anywhere else. Falling back to free providers (Pollinations, then APIAIFree, then StoneCH) happens only when the network or the provider server is down. Do not send anything private if that bothers you.'),
             ),
           ),
         ],
@@ -5115,18 +5614,34 @@ class _AddModelScreenState extends State<AddModelScreen> {
   void initState() {
     super.initState();
     _model.addListener(_modelChanged);
+    _key.addListener(_keyChanged);
   }
 
   void _modelChanged() {
     if (mounted && !_visionTouched) setState(() {});
   }
 
-  bool get _vision =>
-      _visionTouched ? _visionValue : visionDefault(_vendor.id, _model.text);
+  void _keyChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// القيمة اللي بتتحفظ: null معناها "احسبها من المزوّد والاسم" لحد ما
+  /// المستخدم يلمس المفتاح بنفسه.
+  bool? get _visionOverride => _visionTouched ? _visionValue : null;
+
+  bool get _vision => _visionOverride ?? visionDefault(_vendor.id, _model.text);
+
+  /// لو شكل المفتاح بتاع مزوّد تاني، بنقول للمستخدم قبل ما يحفظ.
+  Vendor? get _keyVendorGuess {
+    final String? guess = vendorForKey(_key.text);
+    if (guess == null || guess == _vendor.id) return null;
+    return vendorById(guess);
+  }
 
   @override
   void dispose() {
     _model.removeListener(_modelChanged);
+    _key.removeListener(_keyChanged);
     _name.dispose();
     _url.dispose();
     _model.dispose();
@@ -5282,7 +5797,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
         apiKey: _key.text,
         kind: _vendor.kind,
         provider: _vendor.id,
-        vision: _vision,
+        visionOverride: _visionOverride,
       );
     } on AppError catch (error) {
       if (!mounted) return;
@@ -5383,6 +5898,32 @@ class _AddModelScreenState extends State<AddModelScreen> {
               ),
             ),
           ),
+          if (_keyVendorGuess != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Row(
+              children: <Widget>[
+                Icon(Icons.info_outline, size: 16, color: Colors.amberAccent),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    l.t(
+                      'المفتاح ده شكله مفتاح ${_keyVendorGuess!.label}. لو هو كده، اختار المزوّد الصح، وإلا الطلب هيرجع بمفتاح مرفوض.',
+                      'This key looks like a ${_keyVendorGuess!.label} key. If it is, pick that provider, or the request will come back as a rejected key.',
+                    ),
+                    key: const Key('keyShapeHint'),
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.amberAccent,
+                    ),
+                  ),
+                ),
+                TextButton(
+                  onPressed: () => _pickVendor(_keyVendorGuess!),
+                  child: Text(l.t('استخدمه', 'Use it')),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 12),
           TextField(
             controller: _name,
@@ -5461,8 +6002,8 @@ class _AddModelScreenState extends State<AddModelScreen> {
           const SizedBox(height: 8),
           Text(
             l.t(
-              'تنبيه: لو النموذج ده فشل، رسالتك (من غير المفتاح) بتتبعت تلقائياً لمزوّدين مجانيين تانيين (Pollinations ثم APIAIFree ثم StoneCH).',
-              'Note: if this model fails, your message (never the key) is sent automatically to other free providers (Pollinations, then APIAIFree, then StoneCH).',
+              'تنبيه: مفتاحك بيتبعت لمزوّده بس. لو المفتاح اترفض أو اسم الموديل غلط، التطبيق بيوقف ويقولك السبب. التحويل لمزوّدين مجانيين تانيين (Pollinations ثم APIAIFree ثم StoneCH) بيحصل بس لو الشبكة أو سيرفر المزوّد وقع.',
+              'Note: your key goes only to its own provider. If the key is rejected or the model id is wrong, the app stops and tells you why. Falling back to other free providers (Pollinations, then APIAIFree, then StoneCH) happens only when the network or the provider server is down.',
             ),
             key: const Key('fallbackNote'),
             style: const TextStyle(fontSize: 12, color: Colors.white54),
@@ -5568,7 +6109,18 @@ class SettingsScreen extends StatelessWidget {
             ListTile(
               leading: Icon(Icons.image_outlined),
               title: Text(l.t('توليد صورة', 'Generate an image')),
-              subtitle: Text(l.t('بمفتاح OpenAI، مدفوع', 'With an OpenAI key, paid')),
+              subtitle: Text(
+                settings.activeCanGenerateImages
+                    ? l.t(
+                        'بمفتاح ${settings.active!.vendor.label}، مدفوع بحسب استهلاكك',
+                        'With a ${settings.active!.vendor.label} key, paid by your usage',
+                      )
+                    : kNoImageGenMessage(
+                        settings.active?.vendor.label ?? settings.label,
+                      ),
+                key: const Key('imageGenTile'),
+                style: const TextStyle(fontSize: 12),
+              ),
               onTap: () => _push(context, ImageGenScreen(state: state)),
             ),
             ListTile(
@@ -6148,39 +6700,61 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
   late final ChatApi _api = widget.api ?? ChatApi();
   late final ImageSaver _saver = widget.saver ?? const DeviceImageSaver();
   final TextEditingController _prompt = TextEditingController();
-  final TextEditingController _model =
-      TextEditingController(text: ChatApi.defaultImageModel);
+  late final TextEditingController _model = TextEditingController(
+    text: imageModelDefault(_providerOf(widget.state)),
+  );
   String _size = '1024x1024';
+  String _provider = '';
   bool _busy = false;
   String? _error;
   String? _info;
   Uint8List? _image;
 
+  /// الموديل الشغال في الشات. توليد الصور بيمشي على مزوّده ومفتاحه.
+  Model? get _active => widget.state.settings.active;
+
+  /// المزوّد الشغال بيعمل صور؟ (المجاني وموديلات النص: لأ)
+  bool get _can => widget.state.settings.activeCanGenerateImages;
+
+  String get _label => _active?.vendor.label ?? widget.state.settings.label;
+
+  static String _providerOf(AppState state) =>
+      state.settings.active?.provider ?? 'openai';
+
+  @override
+  void initState() {
+    super.initState();
+    _provider = _providerOf(widget.state);
+    widget.state.addListener(_onState);
+  }
+
+  void _onState() {
+    final String provider = _providerOf(widget.state);
+    if (provider == _provider) return;
+    _provider = provider;
+    if (!mounted) return;
+    setState(() {
+      // مزوّد تاني: اسم موديل الصور الافتراضي بيتغير معاه.
+      _model.text = imageModelDefault(provider);
+      _error = null;
+      _image = null;
+      _info = null;
+    });
+  }
+
   @override
   void dispose() {
+    widget.state.removeListener(_onState);
     _prompt.dispose();
     _model.dispose();
     super.dispose();
   }
 
-  /// أول نموذج OpenAI بمفتاح (الشغال الأول).
-  Model? get _account {
-    Model? first;
-    for (final Model m in widget.state.settings.models) {
-      if (m.provider != 'openai' || m.apiKey.trim().isEmpty) continue;
-      if (m.id == widget.state.settings.activeId) return m;
-      first ??= m;
-    }
-    return first;
-  }
-
   Future<void> _generate() async {
-    final Model? account = _account;
-    if (account == null) {
-      setState(() => _error = l.t(
-            'ضيف نموذج OpenAI بمفتاحك الأول من "النماذج". التوليد بيشتغل بمفتاح OpenAI بس.',
-            'Add an OpenAI model with your key first (Models). Generation works with an OpenAI key only.',
-          ));
+    final Model? account = _active;
+    if (account == null || !_can) {
+      // الرسالة دي هي نفسها اللي ظاهرة فوق؛ مش بنبعت طلب فاشل.
+      setState(() => _error = kNoImageGenMessage(_label));
       return;
     }
     if (_busy) return;
@@ -6237,15 +6811,64 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
   @override
   Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
+    final bool openAi = _active?.provider == 'openai';
     return Scaffold(
       appBar: AppBar(title: Text(l.t('توليد صورة', 'Generate an image'))),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         children: <Widget>[
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+            decoration: BoxDecoration(
+              color: Colors.white.withValues(alpha: 0.06),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.white24),
+            ),
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  _can ? Icons.check_circle_outline : Icons.block,
+                  size: 18,
+                  color: _can ? Colors.greenAccent : scheme.error,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _can
+                        ? l.t(
+                            'بيولّد بمفتاح $_label · ${_active?.model ?? ''}',
+                            'Generates with the $_label key · ${_active?.model ?? ''}',
+                          )
+                        : kNoImageGenMessage(_label),
+                    key: const Key('imageCapability'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: _can ? Colors.white70 : scheme.error,
+                    ),
+                  ),
+                ),
+                if (!_can)
+                  TextButton(
+                    key: const Key('imageGenChangeModel'),
+                    onPressed: () => Navigator.of(context).push<void>(
+                      MaterialPageRoute<void>(
+                        builder: (BuildContext context) =>
+                            AddModelScreen(state: widget.state),
+                      ),
+                    ),
+                    child: Text(
+                      l.t('غيّر النموذج', 'Change the model'),
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
           Text(
             l.t(
-              'بيبعت الوصف لـOpenAI بس، بمفتاحك. خدمة مدفوعة بحسب استهلاكك عند OpenAI (مش مجانية)، والسعر بيتحسب بالتوكنز مش بسعر ثابت للصورة. ومفيش مزوّد تاني بيستلم حاجة. موديلات الصور ممكن تحتاج توثيق المؤسسة عند OpenAI.',
-              'Sends the description to OpenAI only, with your key. A paid service billed by OpenAI on usage (not free), priced by tokens, not a fixed price per image. No other provider receives anything. Image models may need organization verification at OpenAI.',
+              'الوصف بيتبعت للمزوّد الشغال بمفتاحك، والخدمة مدفوعة بحسب استهلاكك عنده (مش مجانية)، ومفيش مزوّد تاني بيستلم حاجة. موديلات الصور ممكن تحتاج تفعيل أو توثيق من لوحة المزوّد.',
+              'The description goes to the active provider with your key. The service is paid on your usage there (not free) and no other provider receives anything. Image models may need enabling or verification in the provider console.',
             ),
             key: const Key('imageGenNote'),
             style: const TextStyle(fontSize: 12, color: Colors.white60),
@@ -6265,33 +6888,56 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
           TextField(
             key: const Key('imageModel'),
             controller: _model,
+            enabled: _can,
             textDirection: TextDirection.ltr,
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
               labelText: l.t('اسم موديل الصور', 'Image model id'),
+              helperText: l.t(
+                'اسم الموديل زي ما المزوّد بيطلبه',
+                'The model id exactly as the provider lists it',
+              ),
             ),
           ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            children: <Widget>[
-              for (final String size in const <String>['1024x1024', '1536x1024', '1024x1536'])
-                ChoiceChip(
-                  label: Text(size),
-                  selected: _size == size,
-                  onSelected: (bool _) => setState(() => _size = size),
-                ),
-            ],
-          ),
+          if (openAi) ...<Widget>[
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              children: <Widget>[
+                for (final String size in const <String>['1024x1024', '1536x1024', '1024x1536'])
+                  ChoiceChip(
+                    label: Text(size),
+                    selected: _size == size,
+                    onSelected: (bool _) => setState(() => _size = size),
+                  ),
+              ],
+            ),
+          ],
           const SizedBox(height: 16),
           FilledButton.icon(
             key: const Key('generateImage'),
-            onPressed: _busy ? null : _generate,
+            onPressed: (_busy || !_can) ? null : _generate,
             icon: _busy
                 ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
                 : const Icon(Icons.auto_awesome),
-            label: Text(_busy ? l.t('بولّد…', 'Generating…') : l.t('ولّد', 'Generate')),
+            label: Text(
+              _busy
+                  ? l.t('بولّد…', 'Generating…')
+                  : l.t('ولّد', 'Generate'),
+            ),
           ),
+          if (!_can)
+            Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: Text(
+                l.t(
+                  'الزرار مقفول لحد ما تختار نموذج من مزوّد بيعمل صور (OpenAI أو Google Gemini).',
+                  'The button stays disabled until you pick a model from a provider that generates images (OpenAI or Google Gemini).',
+                ),
+                key: const Key('imageGenDisabled'),
+                style: const TextStyle(fontSize: 12, color: Colors.white54),
+              ),
+            ),
           if (_error != null)
             Padding(
               padding: const EdgeInsets.only(top: 12),
