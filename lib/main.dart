@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'package:flutter/scheduler.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -41,6 +42,63 @@ class L {
 L get l => L(_arabic);
 
 // ---------------------------------------------------------------------------
+// قراءة آمنة من البيانات المحفوظة
+// ---------------------------------------------------------------------------
+
+/// أي قيمة محفوظة ممكن تكون بشكل قديم أو تالفة. الدوال دي بترجع الافتراضي
+/// بدل ما ترمي استثناء، عشان التطبيق يفتح دايماً حتى لو الملف المحفوظ باظ.
+String jsonText(Object? value, [String fallback = '']) {
+  if (value is String) return value;
+  if (value == null) return fallback;
+  if (value is num || value is bool) return value.toString();
+  return fallback;
+}
+
+bool jsonFlag(Object? value, [bool fallback = false]) {
+  if (value is bool) return value;
+  if (value is num) return value != 0;
+  if (value is String) {
+    final String text = value.trim().toLowerCase();
+    if (text == 'true' || text == '1' || text == 'yes') return true;
+    if (text == 'false' || text == '0' || text == 'no') return false;
+  }
+  return fallback;
+}
+
+int jsonInt(Object? value, [int fallback = 0]) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value.trim()) ?? fallback;
+  return fallback;
+}
+
+double jsonNumber(Object? value, [double fallback = 0]) {
+  if (value is num) return value.toDouble();
+  if (value is String) return double.tryParse(value.trim()) ?? fallback;
+  return fallback;
+}
+
+/// خريطة JSON كخريطة نصية، أو null لو مش خريطة.
+Map<String, dynamic>? jsonMap(Object? value) {
+  if (value is! Map) return null;
+  final Map<String, dynamic> out = <String, dynamic>{};
+  value.forEach((Object? key, Object? item) {
+    if (key != null) out[key.toString()] = item;
+  });
+  return out;
+}
+
+/// بيقص النص من غير ما يقطع إيموجي أو أي حرف مركّب في النص.
+String clipText(String text, int max) {
+  if (max <= 0) return '';
+  if (text.length <= max) return text;
+  int end = max;
+  final int unit = text.codeUnitAt(end - 1);
+  if (unit >= 0xD800 && unit <= 0xDBFF && end < text.length) end -= 1;
+  return '${text.substring(0, end)}…';
+}
+
+// ---------------------------------------------------------------------------
 // كلام ثابت
 // ---------------------------------------------------------------------------
 
@@ -54,6 +112,12 @@ const String kGreetingEn =
     'Hi, my name is Jostarika. Ask me anything, or tap the mic and talk.';
 
 const String kFreeId = 'free';
+
+/// عنوان المحادثة اللي لسه مفيش فيها كلام من المستخدم.
+const String kNewChatTitle = 'محادثة جديدة';
+
+/// معرّف الشات الخفي. ثابت، ومش بيتحفظ على الجهاز.
+const String kHiddenChatId = 'hidden';
 const String kFreeTitle = 'المجاني';
 const String kFreeSubtitle = 'Pollinations وبعده بدائل — من غير مفتاح';
 
@@ -185,6 +249,10 @@ String kNoVisionMessage() => l.t(
 /// أقصى طول نص بيتبعت في طلب واحد قبل ما نقسّمه.
 const int kChunkSize = 6000;
 
+/// أقصى طول لرسالة واحدة. أطول من كده بيتهزّ المزوّد والرد بيرجع خطأ،
+/// فبنقول للمستخدم قبل ما نبعت.
+const int kMaxMessageChars = 12000;
+
 // ---------------------------------------------------------------------------
 // الأوضاع (personas)
 // ---------------------------------------------------------------------------
@@ -258,10 +326,19 @@ Persona personaById(String id) {
 
 /// أي خطأ بيوصل للمستخدم لازم يكون واحد من دول، وبالعربي.
 class AppError implements Exception {
-  const AppError(this.message, {this.status, this.blocking = false});
+  const AppError(
+    this.message, {
+    this.status,
+    this.blocking = false,
+    this.rejection,
+  });
 
   final String message;
   final int? status;
+
+  /// لو الخطأ ده رفض مفتاح أو موديل، هنا السبب والتفاصيل. الواجهة بتعرض
+  /// بلوك [KeyRejectCard] بدل سطر الخطأ العادي.
+  final KeyRejection? rejection;
 
   /// الخطأ ده عن المفتاح أو اسم الموديل نفسه. في الحالة دي مفيش تحويل
   /// لمزوّد مجاني، لأن المستخدم لازم يشوف السبب بدل ما الرد ييجي من مكان تاني.
@@ -311,11 +388,10 @@ class Msg {
       };
 
   static Msg fromJson(Map<String, dynamic> json) => Msg(
-        (json['role'] ?? 'user') as String,
-        (json['text'] ?? '') as String,
-        at:
-            json['at'] is String ? DateTime.tryParse(json['at'] as String) : null,
-        hadImage: json['img'] == true,
+        jsonText(json['role'], 'user') == 'model' ? 'model' : 'user',
+        jsonText(json['text']),
+        at: json['at'] is String ? DateTime.tryParse(json['at'] as String) : null,
+        hadImage: jsonFlag(json['img']),
       );
 }
 
@@ -340,25 +416,24 @@ class Chat {
         'updatedAt': updatedAt.toIso8601String(),
       };
 
-  static Chat fromJson(Map<String, dynamic> json) => Chat(
-        id: (json['id'] ?? '') as String,
-        title: (json['title'] ?? 'محادثة') as String,
-        messages: (json['messages'] is List)
-            ? (json['messages'] as List)
-                .whereType<Map<dynamic, dynamic>>()
-                .map(
-                  (Map<dynamic, dynamic> item) => Msg.fromJson(
-                    item.map(
-                      (dynamic key, dynamic value) =>
-                          MapEntry<String, dynamic>(key.toString(), value),
-                    ),
-                  ),
-                )
-                .toList()
-            : <Msg>[],
-        updatedAt: DateTime.tryParse((json['updatedAt'] ?? '') as String) ??
-            DateTime.now(),
-      );
+  static Chat fromJson(Map<String, dynamic> json) {
+    final List<Msg> messages = <Msg>[];
+    final Object? raw = json['messages'];
+    if (raw is List) {
+      for (final Object? item in raw) {
+        final Map<String, dynamic>? map = jsonMap(item);
+        if (map != null) messages.add(Msg.fromJson(map));
+      }
+    }
+    final String title = jsonText(json['title'], 'محادثة').trim();
+    return Chat(
+      id: jsonText(json['id']),
+      title: title.isEmpty ? 'محادثة' : title,
+      messages: messages,
+      updatedAt:
+          DateTime.tryParse(jsonText(json['updatedAt'])) ?? DateTime.now(),
+    );
+  }
 }
 
 /// اللي المساعد فاكره عن المستخدم.
@@ -395,12 +470,17 @@ class Profile {
         'notes': notes,
       };
 
-  static Profile fromJson(Map<String, dynamic> json) => Profile(
-        name: (json['name'] ?? '') as String,
-        notes: (json['notes'] is List)
-            ? (json['notes'] as List).map((dynamic n) => n.toString()).toList()
-            : <String>[],
-      );
+  static Profile fromJson(Map<String, dynamic> json) {
+    final List<String> notes = <String>[];
+    final Object? raw = json['notes'];
+    if (raw is List) {
+      for (final Object? item in raw) {
+        final String note = jsonText(item).trim();
+        if (note.isNotEmpty) notes.add(note);
+      }
+    }
+    return Profile(name: jsonText(json['name']), notes: notes);
+  }
 }
 
 /// مزوّد معروف بإعداداته الجاهزة.
@@ -552,6 +632,17 @@ Vendor vendorById(String id) {
   return kVendors.last;
 }
 
+bool vendorExists(String id) {
+  for (final Vendor vendor in kVendors) {
+    if (vendor.id == id) return true;
+  }
+  return false;
+}
+
+/// المفتاح بيتلزق ساعات وفيه مسافات أو سطر جديد في الآخر، أو بيتقسم على
+/// سطرين. المفاتيح مالهاش مسافات، فبنشيلهم كلهم قبل ما نحفظ أو نستخدم.
+String normalizeKey(String key) => key.replaceAll(RegExp(r'\s+'), '').trim();
+
 /// هل الموديل ده معروف إنه بيقبل صور؟ الأسماء دي متأكد منها من وثائق المزوّد.
 /// أي حاجة تانية بتبدأ مقفولة، والمستخدم يقدر يفتحها بنفسه.
 bool visionDefault(String provider, String model) {
@@ -676,7 +767,7 @@ class Model {
         name: name,
         baseUrl: baseUrl,
         model: model,
-        apiKey: key,
+        apiKey: normalizeKey(key),
         kind: kind,
         provider: provider,
         visionOverride: visionOverride,
@@ -693,21 +784,26 @@ class Model {
         if (visionOverride != null) 'visionOverride': visionOverride,
       };
 
-  static Model fromJson(Map<String, dynamic> json) => Model(
-        id: (json['id'] ?? '') as String,
-        name: (json['name'] ?? '') as String,
-        baseUrl: (json['baseUrl'] ?? '') as String,
-        model: (json['model'] ?? '') as String,
-        apiKey: (json['apiKey'] ?? '') as String,
-        kind: (json['kind'] ?? 'openai') as String,
-        provider: (json['provider'] ?? 'custom') as String,
-        // القيمة القديمة 'vision' كانت بتتحسب مرة واحدة وقت الإضافة وبتبقى
-        // قديمة بعد كده. بنحسبها من المزوّد والاسم كل مرة، والمستخدم بس هو
-        // اللي يثبّتها بنفسه.
-        visionOverride: json['visionOverride'] is bool
-            ? json['visionOverride'] as bool
-            : null,
-      );
+  static Model fromJson(Map<String, dynamic> json) {
+    final String kind = jsonText(json['kind'], 'openai').trim().toLowerCase();
+    final String provider = jsonText(json['provider'], 'custom').trim();
+    return Model(
+      id: jsonText(json['id']).trim(),
+      name: jsonText(json['name']),
+      baseUrl: jsonText(json['baseUrl']).trim(),
+      model: jsonText(json['model']).trim(),
+      // المفتاح القديم اللي كان جوه JSON بيتنقل للتخزين الآمن بعدين.
+      apiKey: normalizeKey(jsonText(json['apiKey'])),
+      kind: kind == 'gemini' || kind == 'anthropic' ? kind : 'openai',
+      provider: vendorExists(provider) ? provider : 'custom',
+      // القيمة القديمة 'vision' كانت بتتحسب مرة واحدة وقت الإضافة وبتبقى
+      // قديمة بعد كده. بنحسبها من المزوّد والاسم كل مرة، والمستخدم بس هو
+      // اللي يثبّتها بنفسه.
+      visionOverride: json['visionOverride'] is bool
+          ? json['visionOverride'] as bool
+          : null,
+    );
+  }
 }
 
 /// إعدادات التطبيق: النماذج، الوضع، التعليمات، الصوت، المكتبة.
@@ -820,41 +916,47 @@ class Settings {
 
   static Settings fromJson(Map<String, dynamic> json) {
     final List<Model> models = <Model>[];
-    final dynamic raw = json['models'];
+    final Set<String> seen = <String>{};
+    final Object? raw = json['models'];
     if (raw is List) {
-      for (final dynamic item in raw) {
-        if (item is Map) {
-          models.add(
-            Model.fromJson(
-              item.map(
-                (dynamic key, dynamic value) =>
-                    MapEntry<String, dynamic>(key.toString(), value),
-              ),
-            ),
-          );
-        }
+      for (final Object? item in raw) {
+        final Map<String, dynamic>? map = jsonMap(item);
+        if (map == null) continue;
+        final Model model = Model.fromJson(map);
+        // نموذج من غير معرّف أو مكرر مش ممكن يتحفظ أو يتشال صح، فبنعديه.
+        if (model.id.isEmpty || !seen.add(model.id)) continue;
+        models.add(model);
       }
     }
     final List<String> prompts = <String>[];
-    final dynamic rawPrompts = json['prompts'];
+    final Object? rawPrompts = json['prompts'];
     if (rawPrompts is List) {
-      for (final dynamic item in rawPrompts) {
-        final String text = item.toString().trim();
-        if (text.isNotEmpty) prompts.add(text);
+      for (final Object? item in rawPrompts) {
+        final String text = jsonText(item).trim();
+        if (text.isNotEmpty && !prompts.contains(text)) prompts.add(text);
       }
     }
+    final String activeId = jsonText(json['activeId'], kFreeId).trim();
+    final bool activeExists =
+        models.any((Model model) => model.id == activeId);
+    final String language =
+        jsonText(json['language'], 'ar').trim().toLowerCase();
+    final String personaId = jsonText(json['personaId'], 'normal').trim();
     return Settings(
       models: models,
-      activeId: (json['activeId'] ?? kFreeId) as String,
-      muted: (json['muted'] ?? false) as bool,
-      personaId: (json['personaId'] ?? 'normal') as String,
-      instruction: (json['instruction'] ?? '') as String,
-      rate: (json['rate'] is num) ? (json['rate'] as num).toDouble() : 0.45,
-      pitch: (json['pitch'] is num) ? (json['pitch'] as num).toDouble() : 1.0,
-      voiceName: (json['voiceName'] ?? '') as String,
+      // موديل شغال مش موجود في القايمة (اتشال أو البيانات باظت) = المجاني.
+      activeId: activeExists || activeId == kFreeId ? activeId : kFreeId,
+      muted: jsonFlag(json['muted']),
+      personaId: kPersonas.any((Persona p) => p.id == personaId)
+          ? personaId
+          : 'normal',
+      instruction: jsonText(json['instruction']),
+      rate: jsonNumber(json['rate'], 0.45).clamp(0.1, 1.0),
+      pitch: jsonNumber(json['pitch'], 1.0).clamp(0.5, 2.0),
+      voiceName: jsonText(json['voiceName']),
       prompts: prompts,
-      handsFree: (json['handsFree'] ?? false) as bool,
-      language: (json['language'] ?? 'ar') as String,
+      handsFree: jsonFlag(json['handsFree']),
+      language: language == 'en' ? 'en' : 'ar',
     );
   }
 }
@@ -901,11 +1003,89 @@ class MemorySecretStore implements SecretStore {
   Future<void> delete(String name) async => values.remove(name);
 }
 
+/// واجهة صغيرة فوق التخزين المحلي، عشان التطبيق يفتح ويشتغل حتى لو التخزين
+/// نفسه مش متاح على الجهاز، ونفس الواجهة بتخلي الاختبارات ملهاش لازمة الجهاز.
+abstract class Prefs {
+  String? getString(String key);
+  bool? getBool(String key);
+  Future<bool> setString(String key, String value);
+  Future<bool> setBool(String key, bool value);
+  Future<bool> remove(String key);
+}
+
+class DevicePrefs implements Prefs {
+  DevicePrefs(this._prefs);
+
+  final SharedPreferences _prefs;
+
+  @override
+  String? getString(String key) => _prefs.getString(key);
+
+  @override
+  bool? getBool(String key) => _prefs.getBool(key);
+
+  @override
+  Future<bool> setString(String key, String value) =>
+      _prefs.setString(key, value);
+
+  @override
+  Future<bool> setBool(String key, bool value) => _prefs.setBool(key, value);
+
+  @override
+  Future<bool> remove(String key) => _prefs.remove(key);
+}
+
+/// تخزين في الذاكرة بس: للاختبارات، ولما التخزين على الجهاز يرفض يفتح.
+/// كل حاجة بتشتغل عادي في الجلسة دي، وبس مش بتفضل بعد قفل التطبيق.
+class MemoryPrefs implements Prefs {
+  MemoryPrefs([Map<String, Object>? values]) {
+    if (values != null) _values.addAll(values);
+  }
+
+  final Map<String, Object> _values = <String, Object>{};
+
+  /// للاختبار: كل كتابة بترجع فاشلة.
+  bool failWrites = false;
+
+  @override
+  String? getString(String key) {
+    final Object? value = _values[key];
+    return value is String ? value : null;
+  }
+
+  @override
+  bool? getBool(String key) {
+    final Object? value = _values[key];
+    return value is bool ? value : null;
+  }
+
+  @override
+  Future<bool> setString(String key, String value) async {
+    if (failWrites) return false;
+    _values[key] = value;
+    return true;
+  }
+
+  @override
+  Future<bool> setBool(String key, bool value) async {
+    if (failWrites) return false;
+    _values[key] = value;
+    return true;
+  }
+
+  @override
+  Future<bool> remove(String key) async {
+    if (failWrites) return false;
+    _values.remove(key);
+    return true;
+  }
+}
+
 class Store {
   Store(this._prefs, [SecretStore? secrets])
       : secrets = secrets ?? const DeviceSecretStore();
 
-  final SharedPreferences _prefs;
+  final Prefs _prefs;
   final SecretStore secrets;
 
   /// صاحب البيانات الحالي. null = النسخة المحلية (من غير حساب).
@@ -927,7 +1107,7 @@ class Store {
   static String localClaimKey = 'jostarika.local.claim';
 
   static Future<Store> open({SecretStore? secrets}) async =>
-      Store(await SharedPreferences.getInstance(), secrets);
+      Store(DevicePrefs(await SharedPreferences.getInstance()), secrets);
 
   Settings loadSettings() {
     final Map<String, dynamic>? json = _readMap(scoped(settingsKey));
@@ -1006,7 +1186,18 @@ class Store {
         ),
       );
     }
-    await _prefs.setString(scoped(settingsKey), jsonEncode(settings.toJson()));
+    final bool ok = await _prefs.setString(
+      scoped(settingsKey),
+      jsonEncode(settings.toJson()),
+    );
+    if (!ok) {
+      throw AppError(
+        l.t(
+          'الإعدادات ماتحفظتش على الجهاز. جرّب تاني.',
+          'The settings were not saved on the device. Try again.',
+        ),
+      );
+    }
   }
 
   /// بيمسح مفتاح نموذج واحد بس، لما المستخدم يحذف النموذج أو يمسح مفتاحه.
@@ -1048,18 +1239,40 @@ class Store {
     return <Chat>[];
   }
 
-  Future<void> saveChats(List<Chat> chats) => _prefs.setString(
-        scoped(chatsKey),
-        jsonEncode(chats.map((Chat chat) => chat.toJson()).toList()),
+  Future<void> saveChats(List<Chat> chats) async {
+    final bool ok = await _prefs.setString(
+      scoped(chatsKey),
+      jsonEncode(chats.map((Chat chat) => chat.toJson()).toList()),
+    );
+    if (!ok) {
+      throw AppError(
+        l.t(
+          'المحادثات ماتحفظتش على الجهاز. جرّب تاني.',
+          'The chats were not saved on the device. Try again.',
+        ),
       );
+    }
+  }
 
   Profile loadProfile() {
     final Map<String, dynamic>? json = _readMap(scoped(profileKey));
     return json == null ? Profile() : Profile.fromJson(json);
   }
 
-  Future<void> saveProfile(Profile profile) =>
-      _prefs.setString(scoped(profileKey), jsonEncode(profile.toJson()));
+  Future<void> saveProfile(Profile profile) async {
+    final bool ok = await _prefs.setString(
+      scoped(profileKey),
+      jsonEncode(profile.toJson()),
+    );
+    if (!ok) {
+      throw AppError(
+        l.t(
+          'الذاكرة ماتحفظتش على الجهاز. جرّب تاني.',
+          'The memory was not saved on the device. Try again.',
+        ),
+      );
+    }
+  }
 
   // ---------- بيانات النسخة اللي كانت من غير حسابات ----------
 
@@ -1206,7 +1419,8 @@ class AppState extends ChangeNotifier {
       this.profileDone = false,
       this.guest = false,
       this.account,
-      this.session})
+      this.session,
+      this.degraded = false})
       : _settings = settings,
         _profile = profile {
     _chats.addAll(chats);
@@ -1239,6 +1453,10 @@ class AppState extends ChangeNotifier {
   /// فيه بيانات محفوظة على الموبايل من قبل الحسابات، ولسه محتاج قرار.
   bool localDataPending = false;
 
+  /// التخزين على الجهاز مش متاح، فالتطبيق شغال في الذاكرة بس. لازم تظهر
+  /// للمستخدم عشان يعرف إن اللي بيكتبه مش هيتحفظ بعد القفل.
+  bool degraded = false;
+
   /// بيزيد كل ما صاحب البيانات يتغير، عشان أي رد جاي متأخر يتلغي.
   int _epoch = 0;
 
@@ -1249,15 +1467,24 @@ class AppState extends ChangeNotifier {
 
   /// الشاشة الرئيسية متاحة؟ (الحسابات مش متفعّلة، أو داخل بحساب، أو ضيف،
   /// ومفيش قرار معلّق)
-  bool canEnter(AccountAuth auth) =>
-      !auth.configured || guest || account != null;
+  bool canEnter(AccountAuth? auth) =>
+      !(auth?.configured ??
+          (kAuthUrl.trim().isNotEmpty && kAuthKey.trim().isNotEmpty)) ||
+      guest ||
+      account != null;
 
   /// بتفتح بيانات الهوية الحالية لوحدها: محادثاتها وذاكرتها بس.
   /// أي رد أو صوت جاي من الهوية اللي قبلها بيتلغي.
   Future<void> activateIdentity() async {
     final String id = identity;
     _store.useOwner(id == kLocalId ? null : id);
-    _settings = await _store.loadSettingsSecure();
+    try {
+      _settings = await _store.loadSettingsSecure();
+    } catch (_) {
+      // تخزين تالف أو مقفول: بنكمل بالإعدادات الافتراضية بدل ما نقع.
+      _settings = Settings();
+      degraded = true;
+    }
     applyLanguage(_settings.arabic);
     _chats
       ..clear()
@@ -1303,18 +1530,35 @@ class AppState extends ChangeNotifier {
     welcomeDone = legacy || _store.isOnboarded(Store.welcomeDoneKey, id);
   }
 
+  /// بتفتح التطبيق دايماً: لو التخزين على الجهاز مش متاح أو البيانات
+  /// المحفوظة تالفة، بتشتغل في الذاكرة بدل ما ترمي وتقفل التطبيق.
   static Future<AppState> load({AccountAuth? auth}) async {
-    final Store store = await Store.open();
+    Store store;
+    bool degraded = false;
+    try {
+      store = await Store.open();
+    } catch (_) {
+      store = Store(MemoryPrefs());
+      degraded = true;
+    }
     final AppState state = AppState(
       store,
-      await store.loadSettingsSecure(),
+      Settings(),
       <Chat>[],
       const Profile(),
-      welcomeDone: store.loadWelcome(),
-      guest: store.loadGuest(),
-      account: store.loadAccount(),
-      session: await store.loadSession(),
+      degraded: degraded,
     );
+    try {
+      state._settings = await store.loadSettingsSecure();
+      state.welcomeDone = store.loadWelcome();
+      state.guest = store.loadGuest();
+      state.account = store.loadAccount();
+      state.session = await store.loadSession();
+    } catch (_) {
+      state._settings = Settings();
+      state.degraded = true;
+    }
+    applyLanguage(state._settings.arabic);
     await state.restoreSession(auth ?? EmailPasswordAuth());
     await state.activateIdentity();
     return state;
@@ -1327,13 +1571,34 @@ class AppState extends ChangeNotifier {
   Chat? get chat => _hidden ?? _open;
   bool get hidden => _hidden != null;
   List<Msg> get messages => chat?.messages ?? const <Msg>[];
+
+  /// محادثة بمعرّفها، أو المحادثة المفتوحة لو المعرّف null. الردود الجاية
+  /// بتتكتب في المحادثة اللي طلبتها بالظبط، مش في اللي مفتوحة وقت وصولها.
+  Chat? chatById(String? id) {
+    if (id == null) return chat;
+    if (_hidden != null && _hidden!.id == id) return _hidden;
+    if (_open != null && _open!.id == id) return _open;
+    for (final Chat item in _chats) {
+      if (item.id == id) return item;
+    }
+    return null;
+  }
+
+  /// رسايل محادثة معيّنة.
+  List<Msg> messagesOf(String? id) => chatById(id)?.messages ?? const <Msg>[];
   bool get handsFree => _settings.handsFree;
 
   /// اللي بيتحط في رسالة النظام. الشات الخفي مش بياخد ذاكرة.
   String get memory => hidden ? '' : _profile.prompt;
 
   /// التعليمات كاملة: الأساس + الوضع + الذاكرة.
-  String get systemInstruction {
+  String get systemInstruction => systemInstructionFor(null);
+
+  /// نفس التعليمات لمحادثة معيّنة. الشات الخفي مش بياخد ذاكرة، حتى لو
+  /// المستخدم فتح محادثة تانية قبل ما الطلب يتبني.
+  String systemInstructionFor(String? chatId) {
+    final bool hideMemory =
+        chatId == kHiddenChatId || (chatId == null && hidden);
     final StringBuffer buffer = StringBuffer(_settings.baseInstruction);
     final Persona current = persona;
     if (current.id != 'normal') {
@@ -1346,7 +1611,7 @@ class AppState extends ChangeNotifier {
     );
     // مين عمل التطبيق: في كل وضع، ومع التعليمات المخصصة كمان.
     buffer.write('\n\n$kMakerInstruction\n$kMakerInstructionEn');
-    final String facts = memory;
+    final String facts = hideMemory ? '' : _profile.prompt;
     if (facts.isNotEmpty) buffer.write('\n\n$facts');
     return buffer.toString();
   }
@@ -1468,7 +1733,7 @@ class AppState extends ChangeNotifier {
     String provider = 'custom',
     bool? visionOverride,
   }) async {
-    final String key = apiKey.trim();
+    final String key = normalizeKey(apiKey);
     if (key.isEmpty) {
       throw AppError(
         l.t('المفتاح فاضي. اكتبه الأول.', 'The key is empty. Type it first.'),
@@ -1500,12 +1765,26 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> deleteModel(String id) async {
-    await _saveSettings(
-      _settings.copyWith(
-        models: _settings.models.where((Model m) => m.id != id).toList(),
-        activeId: _settings.activeId == id ? kFreeId : _settings.activeId,
-      ),
+    final Settings next = _settings.copyWith(
+      models: _settings.models.where((Model m) => m.id != id).toList(),
+      activeId: _settings.activeId == id ? kFreeId : _settings.activeId,
     );
+    _settings = next;
+    applyLanguage(next.arabic);
+    notifyListeners();
+    try {
+      await _write(next);
+      if (saveError != null) saveError = null;
+    } catch (_) {
+      saveError = l.t(
+        'النموذج ماتشالش من الجهاز. جرّب تاني.',
+        'The model was not removed from the device. Try again.',
+      );
+      notifyListeners();
+      return;
+    }
+    // المفتاح بيتشال بعد ما القايمة الجديدة تتحفظ فعلاً، عشان لو الحفظ فشل
+    // النموذج يفضل شغال بمفتاحه بدل ما يبقى في القايمة من غير مفتاح.
     await _store.clearSecret(id);
   }
 
@@ -1617,8 +1896,8 @@ class AppState extends ChangeNotifier {
 
   Chat _blank(String id) => Chat(
         id: id,
-        title: 'محادثة جديدة',
-        messages: <Msg>[Msg('model', kGreeting)],
+        title: kNewChatTitle,
+        messages: <Msg>[Msg('model', l.t(kGreeting, kGreetingEn))],
         updatedAt: DateTime.now(),
       );
 
@@ -1633,7 +1912,7 @@ class AppState extends ChangeNotifier {
 
   /// شات خفي: في الميموري بس، مش بيتحفظ ولا بيدخل الذاكرة.
   void openHidden() {
-    _hidden = _blank('hidden');
+    _hidden = _blank(kHiddenChatId);
     focusIndex = null;
     notifyListeners();
   }
@@ -1660,17 +1939,23 @@ class AppState extends ChangeNotifier {
 
   Future<void> deleteChat(String id) async {
     _chats.removeWhere((Chat chat) => chat.id == id);
-    if (_open?.id == id) _open = null;
+    if (_hidden?.id == id) _hidden = null;
+    if (_open?.id == id) {
+      // المحادثة المفتوحة اتشالت: بنفتح واحدة جديدة فاضية، عشان الشاشة
+      // متفضلش من غير محادثة والرسالة الجديدة تضيع في الفراغ.
+      _open = _blank(DateTime.now().microsecondsSinceEpoch.toString());
+      focusIndex = null;
+    }
     notifyListeners();
-    await _store.saveChats(_chats);
+    await _saveChatsQuiet();
   }
 
   Future<void> _touch(Chat session) async {
-    if (_hidden != null) {
+    // الشات الخفي مش بيتحفظ، ورد جايله مش بيفتحه لو المستخدم قافله.
+    if (session.id == kHiddenChatId) {
       notifyListeners();
       return;
     }
-    _open = session;
     final int index = _chats.indexWhere((Chat chat) => chat.id == session.id);
     if (index >= 0) {
       _chats[index] = session;
@@ -1679,26 +1964,44 @@ class AppState extends ChangeNotifier {
     }
     _chats.sort((Chat a, Chat b) => b.updatedAt.compareTo(a.updatedAt));
     notifyListeners();
-    await _store.saveChats(_chats);
+    await _saveChatsQuiet();
   }
 
-  Future<void> addMessage(Msg message, {int? epoch}) async {
+  /// بتحفظ المحادثات، ولو الحفظ فشل بتظهر رسالة للمستخدم بدل ما ترمي
+  /// استثناء في مكان مش مستنيها.
+  Future<void> _saveChatsQuiet() async {
+    try {
+      await _store.saveChats(_chats);
+      if (saveError != null) {
+        saveError = null;
+        notifyListeners();
+      }
+    } catch (_) {
+      saveError = l.t(
+        'المحادثات ماتحفظتش على الجهاز. جرّب تاني.',
+        'The chats were not saved on the device. Try again.',
+      );
+      notifyListeners();
+    }
+  }
+
+  Future<void> addMessage(Msg message, {int? epoch, String? chatId}) async {
     // رد جاي من هوية تانية اتغيّرت في النص: بيتلغي، مش بيتحط في شات حد تاني.
     if (epoch != null && epoch != _epoch) return;
-    final Chat? session = chat;
+    final Chat? session = chatById(chatId);
     if (session == null) return;
     session.messages.add(message);
     session.updatedAt = DateTime.now();
-    if (message.fromUser && session.title == 'محادثة جديدة') {
+    if (message.fromUser && session.title == kNewChatTitle) {
       final String text = message.text.trim();
-      session.title = text.length > 40 ? '${text.substring(0, 40)}…' : text;
+      if (text.isNotEmpty) session.title = clipText(text, 40);
     }
     await _touch(session);
   }
 
   /// بيعدل رسالة من المستخدم في مكانها، وبيرمي كل اللي بعدها.
-  Future<void> editMessage(int index, String text) async {
-    final Chat? session = chat;
+  Future<void> editMessage(int index, String text, {String? chatId}) async {
+    final Chat? session = chatById(chatId);
     if (session == null) return;
     if (index < 0 || index >= session.messages.length) return;
     if (!session.messages[index].fromUser) return;
@@ -1803,6 +2106,7 @@ class Provider {
     this.kind = 'openai',
     this.keyless = false,
     this.vision = false,
+    this.vendor = '',
   });
 
   final String name;
@@ -1815,6 +2119,11 @@ class Provider {
   final String kind;
   final bool keyless;
 
+  /// معرّف المزوّد اللي الموديل جاي منه ('openai'، 'groq'، 'free'...).
+  /// مش بيحدد طريقة الاتصال (ده شغل [kind])، بس بيحدد شكل جسم الطلب:
+  /// OpenAI بترفض باراميترات معينة في موديلات معينة، والمزوّدين التانيين لأ.
+  final String vendor;
+
   bool get isGemini => kind == 'gemini';
   bool get isAnthropic => kind == 'anthropic';
 }
@@ -1826,17 +2135,20 @@ const List<Provider> kFreeChain = <Provider>[
     url: 'https://text.pollinations.ai/openai',
     model: 'openai',
     keyless: true,
+    vendor: 'free',
   ),
   Provider(
     name: 'APIAIFree',
     url: 'https://api.apiaifree.com/v1/chat/completions',
     model: 'free-ai',
     keyless: true,
+    vendor: 'free',
   ),
   Provider(
     name: 'StoneCH',
     url: 'https://flm.stonech.at/v1/chat/completions',
     keyless: true,
+    vendor: 'free',
   ),
 ];
 
@@ -1878,12 +2190,180 @@ class CancelToken {
   }
 }
 
+/// هل اسم الموديل ده من عيلة الاستدلال (gpt-5، gpt-6، o1، o3، o4)؟
+/// العيلة دي بتقبل `max_completion_tokens` بس، وبترفض `max_tokens` و
+/// `temperature` و`top_p` بخطأ 400. الحساب على آخر جزء من الاسم، عشان
+/// أسماء زي `openai/gpt-5` من OpenRouter تتقري صح.
+bool isReasoningModelId(String model) {
+  final String m = model.trim().toLowerCase();
+  if (m.isEmpty) return false;
+  final String tail = m.contains('/') ? m.substring(m.lastIndexOf('/') + 1) : m;
+  if (tail.isEmpty) return false;
+  if (tail.startsWith('gpt-5') || tail.startsWith('gpt-6')) return true;
+  if (tail.startsWith('chatgpt-5') || tail.startsWith('chatgpt-6')) return true;
+  return RegExp(r'^o[1-9][0-9]?(-|$)').hasMatch(tail);
+}
+
+/// أي حاجة شكلها مفتاح API. بتتمسح من أي نص جاي من مزوّد قبل ما يتعرض
+/// للمستخدم، عشان المفتاح ميتكتبش في الشات ولا في رسالة خطأ.
+final RegExp _secretPattern = RegExp(
+  r'(AIza[0-9A-Za-z_\-]{10,}'
+  r'|sk-ant-[0-9A-Za-z_\-]{8,}'
+  r'|sk-or-[0-9A-Za-z_\-]{8,}'
+  r'|gsk_[0-9A-Za-z_\-]{8,}'
+  r'|xai-[0-9A-Za-z_\-]{8,}'
+  r'|sk-[0-9A-Za-z_\-]{12,}'
+  r'|(?:api[_-]?key|apikey|access_token|key|token)=[^\s&,;\"\x27]+)',
+);
+
+String redactSecrets(String text) => text.replaceAll(_secretPattern, '•••');
+
+/// جوجل بترجّع سبب وقف الطلب ككود إنجليزي (SAFETY، BLOCKLIST...). بنحوّله
+/// لجملة عربي تفهم منها السبب بدل ما يتعرض الكود لوحده.
+String blockReasonText(String code) {
+  switch (code.trim().toUpperCase()) {
+    case 'SAFETY':
+    case 'PROHIBITED_CONTENT':
+    case 'BLOCKLIST':
+    case 'IMAGE_SAFETY':
+      return l.t(
+        'المحتوى نفسه مرفوض لأسباب أمان.',
+        'the content itself was refused for safety reasons.',
+      );
+    case 'RECITATION':
+      return l.t(
+        'الرد كان فيه نص منقول من مصدر محمي.',
+        'the reply repeated text from a protected source.',
+      );
+    case 'SPII':
+      return l.t(
+        'المحتوى فيه بيانات شخصية حساسة.',
+        'the content contains sensitive personal data.',
+      );
+    case 'OTHER':
+      return l.t('السبب مش واضح في رد جوجل.', 'Google did not say why.');
+    default:
+      return l.t('السبب مش معروف للتطبيق.', 'the app does not know the reason.');
+  }
+}
+
+/// خطأ المزوّد زي ما هو بعته: الرسالة الحقيقية اللي بتشرح السبب.
+class ProviderError {
+  const ProviderError(this.message, {this.code = '', this.type = ''});
+
+  final String message;
+  final String code;
+  final String type;
+
+  bool get isEmpty => message.trim().isEmpty;
+
+  /// الرسالة ومعاها الكود والنوع لو المزوّد بعتهم. سطر واحد ومحدود الطول،
+  /// عشان تتحط جوه جملة عربي وتتعرض في الشات.
+  String get detail {
+    String text =
+        redactSecrets(message.replaceAll(RegExp(r'\s+'), ' ').trim());
+    if (text.length > 400) text = '${text.substring(0, 400)}…';
+    final List<String> extra = <String>[
+      if (code.trim().isNotEmpty) 'code: ${code.trim()}',
+      if (type.trim().isNotEmpty) 'type: ${type.trim()}',
+    ];
+    if (extra.isEmpty) return text;
+    return '$text (${extra.join(', ')})';
+  }
+}
+
+String _errText(dynamic value) {
+  if (value == null) return '';
+  if (value is String) return value;
+  if (value is num || value is bool) return value.toString();
+  return '';
+}
+
+/// بيقرا رسالة الخطأ من جسم رد المزوّد، وكل مزوّد وبيعته بشكله:
+/// OpenAI: {"error": {"message": ..., "type": ..., "code": ...}}
+/// Google: {"error": {"code": 400, "message": ..., "status": "INVALID_ARGUMENT"}}
+/// Anthropic: {"type": "error", "error": {"type": ..., "message": ...}}
+/// وبعض المزوّدين بيرجّعوا {"message": ...} أو {"detail": ...} على طول.
+/// بيرجّع null لو مفيش رسالة مفهومة في الجسم.
+ProviderError? parseProviderError(String body) {
+  final String raw = body.trim();
+  if (raw.isEmpty) return null;
+  dynamic decoded;
+  try {
+    decoded = jsonDecode(raw);
+  } catch (_) {
+    return null;
+  }
+  if (decoded is List && decoded.isNotEmpty) decoded = decoded.first;
+  if (decoded is! Map) return null;
+  final dynamic error = decoded['error'];
+  if (error is String && error.trim().isNotEmpty) {
+    return ProviderError(error, code: _errText(decoded['code']));
+  }
+  if (error is Map) {
+    final String message = _errText(error['message']);
+    final String type = _errText(error['type']).isNotEmpty
+        ? _errText(error['type'])
+        : _errText(error['status']);
+    if (message.isEmpty) {
+      // جوجل ساعات بيبعت الحالة بس من غير رسالة.
+      if (type.isEmpty) return null;
+      return ProviderError(type, code: _errText(error['code']));
+    }
+    return ProviderError(
+      message,
+      code: _errText(error['code']),
+      type: type,
+    );
+  }
+  for (final String key in <String>[
+    'message',
+    'detail',
+    'error_description',
+    'msg',
+  ]) {
+    final String message = _errText(decoded[key]);
+    if (message.isNotEmpty) {
+      return ProviderError(
+        message,
+        code: _errText(decoded['code']),
+        type: _errText(decoded['type']),
+      );
+    }
+  }
+  return null;
+}
+
+/// أربع حالات مختلفة بييجي بيهم 429، وكل واحدة ليها كلام مختلف للمستخدم:
+/// فلوس/رصيد خلص، حصة يومية بترجع لوحدها، حد سريع بيتحل بالاستنى، أو حاجة
+/// التطبيق مش عارف يصنّفها.
+enum _LimitKind { billing, dailyQuota, shortThrottle, unknown }
+
 class ChatApi {
   ChatApi({http.Client? client}) : _client = client ?? http.Client();
 
   final http.Client _client;
 
+  /// بيقفل الاتصالات المفتوحة. بيتنادى لما الشاشة اللي عملته تتقفل.
+  void close() {
+    try {
+      _client.close();
+    } catch (_) {
+      // خلاص.
+    }
+  }
+
   static const Duration _timeout = Duration(seconds: 60);
+
+  /// أقصى عدد رسايل بيتبعت للموديل في الطلب الواحد. المحادثة كلها بتفضل
+  /// محفوظة على الجهاز، بس مش كلها بتتبعت كل مرة: الطلب بيكبر بلا حدود
+  /// والمزوّد بيرفضه أو بيرد ببطء.
+  static const int kContextMessages = 24;
+
+  static List<Msg> context(List<Msg> messages) {
+    if (messages.length <= kContextMessages) return messages;
+    return messages.sublist(messages.length - kContextMessages);
+  }
 
   /// بيرجّع رسالة خطأ لو الرابط مش HTTPS سليم، وإلا null.
   /// HTTPS بس، حتى للـlocalhost، عشان المفتاح عمره ما يمشي من غير تشفير.
@@ -1935,12 +2415,13 @@ class ChatApi {
         Provider(
           name: chosen.title,
           url: chosen.isGemini ? '' : chosen.baseUrl,
-          apiKey: chosen.apiKey,
+          apiKey: normalizeKey(chosen.apiKey),
           model: chosen.isGemini && chosen.model.trim().isEmpty
               ? kGeminiModel
               : chosen.model,
           kind: chosen.kind,
           vision: chosen.vision,
+          vendor: chosen.provider,
         ),
       );
     }
@@ -1959,6 +2440,9 @@ class ChatApi {
     CancelToken? cancel,
   }) async {
     final List<String> failures = <String>[];
+    // أول رفض مفتاح/موديل في السلسلة، عشان لو كل المزوّدين فشلوا يظهر
+    // السبب الحقيقي في البلوك بدل رسالة عامة.
+    KeyRejection? rejection;
     final Model? chosen = settings.active;
     List<Provider> providers = chain(settings);
     bool attach = false;
@@ -1993,9 +2477,12 @@ class ChatApi {
         rethrow;
       } on AppError catch (error) {
         if (keyed && error.blocksFallback) rethrow;
+        rejection ??= error.rejection;
         failures.add('${provider.name}: ${error.message}');
-      } catch (error) {
-        failures.add('${provider.name}: $error');
+      } catch (_) {
+        failures.add(
+          '${provider.name}: ${l.t('مشكلة مش متوقعة في الاتصال بالمزوّد.', 'An unexpected problem talking to the provider.')}',
+        );
       }
     }
     throw AppError(
@@ -2003,6 +2490,7 @@ class ChatApi {
           ? l.t('مفيش مزوّد متاح دلوقتي.', 'No provider available right now.')
           : 'مقدرتش أوصل لأي مزوّد. ${failures.join(' | ')}'
               '${attach ? ' ${l.t('الصورة ماتبعتتش لأي مزوّد تاني.', 'The image was not sent to any other provider.')}' : ''}',
+      rejection: rejection,
     );
   }
 
@@ -2017,6 +2505,7 @@ class ChatApi {
   Future<List<String>> facts({
     required Settings settings,
     required List<Msg> messages,
+    CancelToken? cancel,
   }) async {
     String instruction =
         'استخرج من المحادثة دي حقائق ثابتة ومفيدة عن المستخدم (اسمه، شغله، '
@@ -2028,6 +2517,7 @@ class ChatApi {
         Msg('user', instruction),
         ...messages.where((Msg m) => m.text.trim().isNotEmpty),
       ],
+      cancel: cancel,
     );
     final List<String> facts = <String>[];
     for (final String line in reply.text.split('\n')) {
@@ -2045,21 +2535,26 @@ class ChatApi {
     required Settings settings,
     required String text,
     String system = kDefaultInstruction,
+    CancelToken? cancel,
   }) async {
     final List<String> parts = split(text);
     if (parts.isEmpty) throw AppError(l.t('مفيش نص يتلخص.', 'Nothing to summarize.'));
     if (parts.length == 1) {
+      cancel?.throwIfCancelled();
       final Reply reply = await ask(
         settings: settings,
         system: system,
         messages: <Msg>[
           Msg('user', 'لخص النص ده بالعربي في نقاط قصيرة وواضحة:\n\n${parts.first}'),
         ],
+        cancel: cancel,
       );
       return reply.text;
     }
     final List<String> summaries = <String>[];
     for (int index = 0; index < parts.length; index++) {
+      // المستخدم ممكن يوقف في أي جزء، مش بعد ما كل الأجزاء تخلص.
+      cancel?.throwIfCancelled();
       final Reply reply = await ask(
         settings: settings,
         system: system,
@@ -2070,9 +2565,11 @@ class ChatApi {
             'لخصه في نقاط قصيرة:\n\n${parts[index]}',
           ),
         ],
+        cancel: cancel,
       );
       summaries.add('الجزء ${index + 1}:\n${reply.text}');
     }
+    cancel?.throwIfCancelled();
     final Reply combined = await ask(
       settings: settings,
       system: system,
@@ -2083,6 +2580,7 @@ class ChatApi {
           'بالعربي، في نقاط، من غير تكرار:\n\n${summaries.join('\n\n')}',
         ),
       ],
+      cancel: cancel,
     );
     return combined.text;
   }
@@ -2137,16 +2635,18 @@ class ChatApi {
       if (provider.url.trim().isEmpty) {
         throw AppError(l.t('المزوّد ده مالوش رابط.', 'This provider has no URL.'));
       }
-      if (provider.apiKey.trim().isEmpty) {
+      if (normalizeKey(provider.apiKey).isEmpty) {
         throw AppError(
           l.t('مفيش مفتاح متظبط.', 'No key is set.'),
           blocking: true,
         );
       }
       final String? bad = urlProblem(provider.url);
-      if (bad != null) throw AppError(bad);
+      if (bad != null) {
+        throw AppError(bad, rejection: const KeyRejection(KeyRejectReason.wrongUrl));
+      }
       uri = Uri.parse(provider.url.trim());
-      headers['x-api-key'] = provider.apiKey.trim();
+      headers['x-api-key'] = normalizeKey(provider.apiKey);
       headers['anthropic-version'] = '2023-06-01';
       body = anthropicBody(
         messages,
@@ -2160,7 +2660,7 @@ class ChatApi {
       final String model = provider.model.trim().isEmpty
           ? kGeminiModel
           : provider.model.trim();
-      if (provider.apiKey.trim().isEmpty) {
+      if (normalizeKey(provider.apiKey).isEmpty) {
         throw AppError(
           l.t('مفيش مفتاح Gemini متظبط.', 'No Gemini key is set.'),
           blocking: true,
@@ -2169,16 +2669,18 @@ class ChatApi {
       uri = Uri.parse(
         '$kGeminiHost/v1beta/models/${Uri.encodeComponent(model)}:generateContent',
       );
-      headers['x-goog-api-key'] = provider.apiKey.trim();
+      headers['x-goog-api-key'] = normalizeKey(provider.apiKey);
       body = geminiBody(messages, system: system, images: images);
     } else {
       if (provider.url.trim().isEmpty) {
         throw AppError(l.t('المزوّد ده مالوش رابط.', 'This provider has no URL.'));
       }
       final String? bad = urlProblem(provider.url);
-      if (bad != null) throw AppError(bad);
+      if (bad != null) {
+        throw AppError(bad, rejection: const KeyRejection(KeyRejectReason.wrongUrl));
+      }
       uri = Uri.parse(provider.url.trim());
-      if (provider.apiKey.trim().isEmpty && !provider.keyless) {
+      if (normalizeKey(provider.apiKey).isEmpty && !provider.keyless) {
         throw AppError(
           l.t(
             'مفيش مفتاح محفوظ للنموذج ده على الجهاز. افتح "النماذج" وأدخل المفتاح تاني.',
@@ -2187,10 +2689,24 @@ class ChatApi {
           blocking: true,
         );
       }
-      if (provider.apiKey.trim().isNotEmpty) {
-        headers['Authorization'] = 'Bearer ${provider.apiKey.trim()}';
+      if (normalizeKey(provider.apiKey).isNotEmpty) {
+        headers['Authorization'] = 'Bearer ${normalizeKey(provider.apiKey)}';
       }
-      body = openAiBody(messages, provider.model, system: system, images: images);
+      // المزوّد المتوافق اللي مالوش معرّف بنعرف اسمه من الرابط: لو رايح
+      // لـ api.openai.com بنعامله كـ OpenAI، وغير كده بنعتبره مزوّد تاني.
+      final String declared = provider.vendor.trim();
+      final String vendor = declared.isEmpty || declared == 'custom'
+          ? (provider.url.toLowerCase().contains('api.openai.com')
+              ? 'openai'
+              : 'custom')
+          : declared;
+      body = openAiBody(
+        messages,
+        provider.model,
+        system: system,
+        images: images,
+        provider: vendor,
+      );
     }
 
     cancel?.throwIfCancelled();
@@ -2204,10 +2720,10 @@ class ChatApi {
       rethrow;
     } on TimeoutException {
       throw AppError(l.t('المزوّد ماردش في وقت معقول. جرّب تاني.', 'The provider did not answer in time. Try again.'));
-    } on SocketException {
-      throw AppError(l.t('مفيش اتصال بالنت. اتأكد من الشبكة وجرّب تاني.', 'No internet connection. Check your network and try again.'));
-    } on http.ClientException {
-      throw AppError(l.t('الاتصال اتقطع قبل ما يرد. جرّب تاني.', 'The connection dropped before the reply. Try again.'));
+    } on SocketException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
+    } on http.ClientException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
     } on HandshakeException {
       throw AppError(l.t('الاتصال مش آمن. جرّب تاني.', 'The connection is not secure. Try again.'));
     }
@@ -2228,6 +2744,7 @@ class ChatApi {
       throw AppError(
         errorFor(response.statusCode, payload),
         status: response.statusCode,
+        rejection: keyRejectionFor(status: response.statusCode, body: payload),
       );
     }
     if (provider.isAnthropic) return anthropicText(payload);
@@ -2252,7 +2769,7 @@ class ChatApi {
     if (!account.canGenerateImages) {
       throw AppError(kNoImageGenMessage(account.vendor.label), blocking: true);
     }
-    final String key = account.apiKey.trim();
+    final String key = normalizeKey(account.apiKey);
     if (key.isEmpty) {
       throw AppError(
         l.t(
@@ -2286,10 +2803,10 @@ class ChatApi {
       ).timeout(const Duration(seconds: 180));
     } on TimeoutException {
       throw AppError(l.t('التوليد أخد وقت أطول من اللازم. جرّب تاني.', 'Generation took too long. Try again.'));
-    } on SocketException {
-      throw AppError(l.t('مفيش اتصال بالنت. اتأكد من الشبكة وجرّب تاني.', 'No internet connection. Check your network and try again.'));
-    } on http.ClientException {
-      throw AppError(l.t('الاتصال اتقطع قبل ما يرد. جرّب تاني.', 'The connection dropped before the reply. Try again.'));
+    } on SocketException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
+    } on http.ClientException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
     } on HandshakeException {
       throw AppError(l.t('الاتصال مش آمن. جرّب تاني.', 'The connection is not secure. Try again.'));
     }
@@ -2330,7 +2847,11 @@ class ChatApi {
           status: 400,
         );
       }
-      throw AppError(errorFor(response.statusCode, payload), status: response.statusCode);
+      throw AppError(
+        errorFor(response.statusCode, payload),
+        status: response.statusCode,
+        rejection: keyRejectionFor(status: response.statusCode, body: payload),
+      );
     }
     return response;
   }
@@ -2504,11 +3025,25 @@ class ChatApi {
     return -1;
   }
 
+  /// أقصى عدد توكنز في الرد للموديلات العادية.
+  static const int kChatMaxTokens = 1024;
+
+  /// عيلة الاستدلال بتحسب توكنز التفكير جوه نفس الميزانية، فميزانية صغيرة
+  /// بتخلص قبل ما تكتب أي كلام وترجع رد فاضي. عشان كده الميزانية أكبر.
+  static const int kReasoningMaxTokens = 8192;
+
+  /// جسم طلب OpenAI وأي مزوّد متوافق معاه.
+  /// الباراميترات بتتبني على حسب المزوّد وعيلة الموديل، مش شكل واحد للكل:
+  /// عيلة gpt-5/gpt-6 وo-series بتقبل `max_completion_tokens` بس وبترفض
+  /// `max_tokens` و`temperature` و`top_p` بخطأ 400، وباقي الموديلات
+  /// (وكل المزوّدين المتوافقين) بتقبل `max_tokens` و`temperature` عادي.
+  /// مش بنبعت أي باراميتر تاني، عشان الطلب ميرجعش 400 على حاجة زيادة.
   static Map<String, dynamic> openAiBody(
     List<Msg> messages,
     String model, {
     String system = kDefaultInstruction,
     bool images = false,
+    String provider = 'openai',
   }) {
     final int imgAt = imageIndex(messages, images);
     final List<Map<String, dynamic>> list = <Map<String, dynamic>>[
@@ -2533,11 +3068,27 @@ class ChatApi {
             : message.text,
       });
     }
+    final bool reasoning = usesReasoningParams(provider, model);
     return <String, dynamic>{
       if (model.trim().isNotEmpty) 'model': model.trim(),
       'messages': list,
-      'temperature': 0.6,
+      if (reasoning)
+        'max_completion_tokens': kReasoningMaxTokens
+      else ...<String, dynamic>{
+        'max_tokens': kChatMaxTokens,
+        'temperature': 0.6,
+      },
     };
+  }
+
+  /// هل نبعت باراميترات عيلة الاستدلال؟ أيوه لو الموديل من العيلة دي
+  /// والطلب رايح لـ OpenAI نفسها. المزوّدين المتوافقين (Groq، OpenRouter،
+  /// Mistral، ...) بيقبلوا `max_tokens` و`temperature` حتى لو اسم الموديل
+  /// فيه gpt-5، فبنبعتلهم الشكل القديم.
+  static bool usesReasoningParams(String provider, String model) {
+    final String p = provider.trim().toLowerCase();
+    if (p != 'openai') return false;
+    return isReasoningModelId(model);
   }
 
   static Map<String, dynamic> geminiBody(
@@ -2633,9 +3184,9 @@ class ChatApi {
             'The provider reply had an unexpected shape.'),
       );
     }
-    final dynamic error = decoded['error'];
-    if (error is Map && error['message'] is String) {
-      throw AppError('${error['message']}');
+    final ProviderError? failure = parseProviderError(body);
+    if (failure != null && !failure.isEmpty) {
+      throw AppError(failure.detail, rejection: keyRejectionFor(body: body));
     }
     final dynamic content = decoded['content'];
     if (content is! List) {
@@ -2685,9 +3236,12 @@ class ChatApi {
           if (alt is String && alt.trim().isNotEmpty) return alt.trim();
         }
       }
-      final dynamic error = decoded['error'];
-      if (error is Map && error['message'] is String) {
-        throw AppError('المزوّد رفض الطلب: ${error['message']}');
+      final ProviderError? failure = parseProviderError(raw);
+      if (failure != null && !failure.isEmpty) {
+        throw AppError(
+          l.t('المزوّد رفض الطلب: ${failure.detail}',
+              'The provider rejected the request: ${failure.detail}'),
+        );
       }
     }
     throw AppError(l.t('رد المزوّد مش مفهوم. جرّب تاني.', 'The provider reply was not understood. Try again.'));
@@ -2704,8 +3258,26 @@ class ChatApi {
     if (decoded is! Map<String, dynamic>) {
       throw AppError(l.t('رد جوجل مش بالشكل المتوقع.', 'The Google reply had an unexpected shape.'));
     }
+    // جوجل بيحط السبب في {"error": {"code": 400, "message": ...,
+    // "status": "INVALID_ARGUMENT"}}. بنعرض رسالته زي ما هي.
+    final ProviderError? failure = parseProviderError(body);
+    if (failure != null && !failure.isEmpty) {
+      throw AppError(
+        l.t('جوجل رفض الطلب: ${failure.detail}',
+            'Google rejected the request: ${failure.detail}'),
+      );
+    }
     final dynamic candidates = decoded['candidates'];
     if (candidates is! List || candidates.isEmpty) {
+      final dynamic feedback = decoded['promptFeedback'];
+      final String blocked =
+          feedback is Map ? _errText(feedback['blockReason']) : '';
+      if (blocked.isNotEmpty) {
+        throw AppError(
+          l.t('جوجل وقف الطلب: ${blockReasonText(blocked)} جرّب صياغة تانية.',
+              'Google stopped the request: ${blockReasonText(blocked)} Try rephrasing.'),
+        );
+      }
       throw AppError(l.t('جوجل رجّع رد فاضي.', 'Google returned an empty reply.'));
     }
     final StringBuffer buffer = StringBuffer();
@@ -2728,30 +3300,410 @@ class ChatApi {
     return text;
   }
 
-  /// رسالة الخطأ بالعربي، من غير أي تفاصيل إنجليزي.
+  /// كلمات معناها إن رصيد الحساب نفسه خلص أو محتاج فلوس. الحالة دي الاستنى
+  /// وإعادة المحاولة مش بيحلوها.
+  static const List<String> _billingSignals = <String>[
+    'insufficient_quota',
+    'exceeded your current quota',
+    'exceed your current quota',
+    'credit balance is too low',
+    'insufficient credit',
+    'insufficient funds',
+    'no credits',
+    'out of credits',
+    'payment required',
+    'payment_required',
+    'account is deactivated',
+    'billing',
+  ];
+
+  /// حد "كل دقيقة" أو "كل ثانية" ده rate limit عادي بيتحل بالاستنى، حتى لو
+  /// جوجل كتبت كلمة quota في الرسالة (بتكتبها في الحالتين).
+  static final RegExp _perUnitLimit =
+      RegExp(r'per[\s_-]*(minute|min|second|sec)\b');
+
+  /// المدة اللي المزوّد طلب الانتظارها: "Please try again in 7.66s" أو
+  /// {"retryDelay": "37s"}. بالثواني، أو null لو مفيش طلب واضح.
+  static final RegExp _retryDelay = RegExp(
+    r'(?:try again in|retry after|retrydelay"?\s*:?)\s*"?(\d+(?:\.\d+)?)\s*'
+    r'(milliseconds?|ms|seconds?|secs?|sec|s|minutes?|mins?|min|m)\b',
+  );
+
+  /// رسالة الخطأ بالعربي، ومعاها سبب المزوّد الحقيقي لما يبعته.
+  /// الغلاف عربي زي ما هو، وجواه رسالة المزوّد نفسه (`error.message`) مع
+  /// الكود والنوع لو موجودين، عشان المستخدم يعرف السبب بدل "رفض الطلب (400)"
+  /// وبس. عمرها ما بتعرض stack trace ولا استثناء من جوه التطبيق.
+  ///
+  /// كل حالة ليها جملة عربي واحدة بتقول حصل إيه واللي المستخدم يعمله بعد كده،
+  /// والكود الرقمي مبيظهرش لوحده أبداً.
   static String errorFor(int status, String body) {
     final String lower = body.toLowerCase();
+    final ProviderError? failure = parseProviderError(body);
+    final String? detail =
+        (failure == null || failure.isEmpty) ? null : failure.detail;
+    final String codeType =
+        '${failure?.code ?? ''} ${failure?.type ?? ''}'.toLowerCase();
+    String withDetail(String ar, String en) =>
+        detail == null ? l.t(ar, en) : l.t('$ar: $detail', '$en: $detail');
+
+    // 429 مش حالة واحدة، ولكل حالة كلام مختلف: فلوس خلصت (الحل مش الاستنى)،
+    // حصة يومية بترجع لوحدها، حد سريع بيتحل بالاستنى، أو حاجة مش واضحة.
+    final _LimitKind kind = _limitKind(lower, codeType);
+    if (status == 402 || kind == _LimitKind.billing) {
+      return withDetail(
+        'الحساب اللي ورا المفتاح ده مفيش فيه رصيد خلاص، والاستنى مش هيحل '
+            'المشكلة. زوّد رصيد في حساب المزوّد، أو غيّر لمزوّد تاني '
+            '(Gemini عنده حصة مجانية).',
+        'The account behind this key is out of credit, and waiting will not '
+            'fix it. Add credit in the provider account, or switch to another '
+            'provider (Gemini has a free tier).',
+      );
+    }
+    if (status == 429) {
+      if (kind == _LimitKind.dailyQuota) {
+        if (_looksLikeGoogle(lower)) {
+          final int hour = _dailyResetLocalHour();
+          return withDetail(
+            'الحصة اليومية المجانية للموديل ده خلصت، وبترجع تاني بعد نص ليل '
+                'بتوقيت كاليفورنيا (حوالي الساعة $hour بتوقيت جهازك). مش محتاج '
+                'تدفع حاجة: استنى لبكرة أو جرّب موديل تاني.',
+            'The free daily allowance for this model is used up. It comes back '
+                'after midnight Pacific time (about $hour:00 on this device '
+                'clock). You do not need to pay anything: wait until tomorrow '
+                'or try another model.',
+          );
+        }
+        return withDetail(
+          'الحصة اليومية المسموحة للموديل ده خلصت، وبترجع تاني بكرة. مش محتاج '
+              'تدفع حاجة: استنى لبكرة أو جرّب موديل تاني.',
+          'The daily allowance for this model is used up and comes back '
+              'tomorrow. You do not need to pay anything: wait until tomorrow '
+              'or try another model.',
+        );
+      }
+      if (kind == _LimitKind.shortThrottle) {
+        final String wait = _waitHint(_retryAfterSeconds(lower));
+        return withDetail(
+          'المزوّد وقف الطلبات دلوقتي لأنه وصل للحد المسموح في الوقت ده. $wait',
+          'The provider is throttling requests right now. $wait',
+        );
+      }
+      return withDetail(
+        'المزوّد رفض الطلب دلوقتي لأنه وصل لحد استخدام، والتطبيق مش عارف نوع '
+            'الحد. جرّب تاني بعد شوية، ولو فضل يحصل جرّب مزوّد أو موديل تاني.',
+        'The provider refused the request because a usage limit was hit, and '
+            'the app cannot tell which limit. Try again in a while, and if it '
+            'keeps happening try another provider or model.',
+      );
+    }
+    if (status == 413 || _looksTooLarge(lower)) {
+      return withDetail(
+        'الطلب كبير على المزوّد (كلام كتير أو صورة كبيرة). قصّر الرسالة أو '
+            'صغّر الصورة وجرّب تاني.',
+        'The request is too large for the provider (too much text or a big '
+            'image). Shorten the message or the image and try again.',
+      );
+    }
+    if (status == 401) {
+      return withDetail(
+        'المفتاح غلط أو منتهي أو اتقفل. افتح "النماذج" وحدّث المفتاح.',
+        'The key is wrong, expired or revoked. Open Models and update the key.',
+      );
+    }
+    if (status == 403) {
+      return withDetail(
+        'المفتاح مش مسموح له بالطلب ده: ممكن الموديل مش متاح لحسابك، أو بلدك '
+            'مش مدعومة، أو الحساب محتاج توثيق. راجع حساب المزوّد أو جرّب موديل '
+            'تاني.',
+        'The key is not allowed to make this request: the model may not be '
+            'available for your account, your region may not be supported, or '
+            'the account may need verification. Check the provider account or '
+            'try another model.',
+      );
+    }
+    if (status == 404) {
+      if (_looksLikeBadUrl(lower)) {
+        return withDetail(
+          'رابط الطلب مش صح (المزوّد مش لاقي المسار ده). راجع رابط الـAPI في '
+              'شاشة "النماذج".',
+          'The request URL is wrong (the provider has no such path). Check the '
+              'API URL in Models.',
+        );
+      }
+      return withDetail(
+        'اسم الموديل مش موجود عند المزوّد. افتح "النماذج" واختار اسم من '
+            'القايمة.',
+        'The provider has no such model id. Open Models and pick an id from '
+            'the list.',
+      );
+    }
     if (status == 400) {
       if (lower.contains('api key not valid') ||
           lower.contains('api_key_invalid') ||
-          lower.contains('api key expired')) {
-        return l.t('المفتاح مش صحيح. اتأكد إنك نسخته كامل.', 'The key is not valid. Make sure you copied all of it.');
+          lower.contains('api key expired') ||
+          lower.contains('invalid api key')) {
+        return withDetail(
+          'المفتاح مش صحيح. اتأكد إنك نسخته كامل.',
+          'The key is not valid. Make sure you copied all of it.',
+        );
       }
-      return l.t('المزوّد رفض الطلب (400). جرّب اسم موديل تاني من قايمة النماذج.', 'The provider rejected the request (400). Try another model id from the models list.');
-    }
-    if (status == 401 || status == 403) {
-      return l.t('المفتاح مرفوض ($status). اتأكد منه أو اعمل واحد جديد.', 'Key rejected ($status). Check it or create a new one.');
-    }
-    if (status == 404) {
-      return l.t('اسم الموديل مش موجود عند المزوّد (404). عدّله من قايمة النماذج.', 'Model id not found at the provider (404). Fix it in the models list.');
-    }
-    if (status == 429) {
-      return l.t('خلصت الحصة (429). استنى دقيقة وجرّب تاني.', 'Quota exhausted (429). Wait a minute and try again.');
+      if (_looksUnsupported(lower)) {
+        return withDetail(
+          'الموديل ده مش بيدعم الإعداد اللي التطبيق بيبعته (زي إعداد مش '
+              'موجود في الموديل ده). جرّب موديل تاني من قايمة النماذج.',
+          'This model does not support the settings the app sends. Try another '
+              'model from the list.',
+        );
+      }
+      return withDetail(
+        'المزوّد رفض الطلب لأن فيه حاجة في الطلب نفسه مش مقبولة عنده. جرّب '
+            'موديل تاني من قايمة النماذج.',
+        'The provider rejected the request because something in it is not '
+            'accepted. Try another model from the list.',
+      );
     }
     if (status >= 500) {
-      return l.t('سيرفر المزوّد واقع ($status). جرّب بعد شوية.', 'The provider server is down ($status). Try again later.');
+      return withDetail(
+        'سيرفر المزوّد فيه مشكلة دلوقتي، ومش من عندك. جرّب تاني بعد شوية.',
+        'The provider server has a problem right now, not on your side. Try '
+            'again in a little while.',
+      );
     }
-    return l.t('المزوّد رجّع خطأ $status.', 'The provider returned error $status.');
+    return withDetail(
+      'المزوّد رجّع خطأ مش متوقع (كود $status). جرّب تاني، ولو فضل يحصل جرّب '
+          'مزوّد تاني.',
+      'The provider returned an unexpected error (code $status). Try again, '
+          'and if it keeps happening try another provider.',
+    );
+  }
+
+  /// بيصنّف 429 من جسم رد المزوّد.
+  static _LimitKind _limitKind(String lower, String codeType) {
+    final String text = '$lower $codeType';
+    // 1) فلوس أو رصيد: الحل مش الاستنى.
+    for (final String signal in _billingSignals) {
+      if (text.contains(signal)) return _LimitKind.billing;
+    }
+    // 2) حصة يومية: بترجع تاني لوحدها، ومش محتاج تدفع حاجة.
+    if (_looksDailyQuota(text)) return _LimitKind.dailyQuota;
+    // 3) حد سريع (في الدقيقة أو الثانية، أو المزوّد طلب وقت انتظار).
+    if (_perUnitLimit.hasMatch(text) ||
+        text.contains('rate_limit') ||
+        text.contains('rate limit') ||
+        text.contains('too many requests') ||
+        _retryAfterSeconds(text) != null) {
+      return _LimitKind.shortThrottle;
+    }
+    // 4) مش واضح.
+    return _LimitKind.unknown;
+  }
+
+  /// حد يومي: "per day" أو quotaId زي GenerateRequestsPerDay... أو RPD.
+  static bool _looksDailyQuota(String text) {
+    if (text.contains('per day') ||
+        text.contains('per_day') ||
+        text.contains('perday') ||
+        text.contains('daily limit') ||
+        text.contains('daily quota') ||
+        text.contains('requests per day') ||
+        text.contains('tokens per day')) {
+      return true;
+    }
+    return RegExp(r'\brpd\b').hasMatch(text);
+  }
+
+  /// هل الرد ده من جوجل؟ (علامات خاصة بجوجل بس، عشان موديل اسمه
+  /// "google/gemini" عند مزوّد تاني ميخليش التطبيق يحسبها جوجل.)
+  static bool _looksLikeGoogle(String text) =>
+      text.contains('googleapis') ||
+      text.contains('resource_exhausted') ||
+      text.contains('generativelanguage') ||
+      text.contains('quota metric') ||
+      text.contains('quotaid');
+
+  /// الساعة اللي الحصة اليومية بترجع فيها بتوقيت الجهاز. جوجل بترجّعها بعد
+  /// نص ليل بتوقيت المحيط الهادي، اللي هو 8 الصبح UTC في الشتا و7 الصبح UTC
+  /// في الصيف.
+  static int _dailyResetLocalHour() {
+    final DateTime now = DateTime.now();
+    final bool summer = now.month >= 4 && now.month <= 10;
+    return DateTime.utc(now.year, now.month, now.day, summer ? 7 : 8)
+        .toLocal()
+        .hour;
+  }
+
+  /// الطلب نفسه أكبر من اللي المزوّد بيقبله (رسايل كتير أو صورة كبيرة).
+  static bool _looksTooLarge(String lower) {
+    for (final String signal in <String>[
+      'too large',
+      'too long',
+      'payload too large',
+      'request entity',
+      'maximum context length',
+      'context_length_exceeded',
+      'exceeds the maximum',
+      'too many tokens',
+      'reduce the length',
+      'image exceeds',
+    ]) {
+      if (lower.contains(signal)) return true;
+    }
+    return false;
+  }
+
+  /// 404 في الغالب معناه اسم موديل غلط، بس لو الرد بيتكلم عن المسار نفسه
+  /// يبقى الرابط هو الغلط.
+  static bool _looksLikeBadUrl(String lower) {
+    if (lower.contains('model')) return false;
+    for (final String signal in <String>[
+      'page not found',
+      'no route',
+      'unknown path',
+      'cannot post',
+      'invalid url',
+      'not a valid url',
+      '<!doctype',
+      '<html',
+    ]) {
+      if (lower.contains(signal)) return true;
+    }
+    return false;
+  }
+
+  /// الموديل مش بيدعم الإعداد اللي التطبيق بيبعته (باراميتر أو نوع رسالة).
+  static bool _looksUnsupported(String lower) {
+    for (final String signal in <String>[
+      'unsupported',
+      'not supported',
+      'does not support',
+      'not allowed for this model',
+      'only supports',
+      'unknown parameter',
+      'unrecognized',
+    ]) {
+      if (lower.contains(signal)) return true;
+    }
+    return false;
+  }
+
+  /// مدة الانتظار اللي المزوّد طلبها بالثواني، من غير ما نعدي ساعة.
+  static int? _retryAfterSeconds(String text) {
+    final Match? match = _retryDelay.firstMatch(text);
+    if (match == null) return null;
+    final double value = double.tryParse(match.group(1) ?? '') ?? 0;
+    if (value <= 0) return null;
+    final String unit = (match.group(2) ?? 's').toLowerCase();
+    final bool millis = unit.startsWith('ms') || unit.startsWith('milli');
+    final bool minutes = !millis && unit.startsWith('m');
+    double seconds = value;
+    if (millis) seconds = value / 1000;
+    if (minutes) seconds = value * 60;
+    final int rounded = seconds.ceil();
+    if (rounded < 1) return 1;
+    return rounded > 3600 ? 3600 : rounded;
+  }
+
+  /// جملة الانتظار، ومكتوبة بالوقت اللي المزوّد طلبه لو طلبه.
+  static String _waitHint(int? seconds) {
+    if (seconds == null) {
+      return l.t('استنى دقيقة وجرّب تاني.', 'Wait a minute and try again.');
+    }
+    if (seconds < 60) {
+      if (seconds == 1) {
+        return l.t(
+          'استنى ثانية واحدة وجرّب تاني.',
+          'Wait a second and try again.',
+        );
+      }
+      if (seconds == 2) {
+        return l.t(
+          'استنى ثانيتين وجرّب تاني.',
+          'Wait two seconds and try again.',
+        );
+      }
+      // من 3 لـ 10 بالجمع المصري: "8 ثواني"، وفوق كده "37 ثانية".
+      final String unit = seconds <= 10 ? 'ثواني' : 'ثانية';
+      return l.t(
+        'استنى $seconds $unit وجرّب تاني.',
+        'Wait $seconds seconds and try again.',
+      );
+    }
+    final int minutes = (seconds / 60).ceil();
+    if (minutes == 1) {
+      return l.t('استنى دقيقة وجرّب تاني.', 'Wait a minute and try again.');
+    }
+    if (minutes == 2) {
+      return l.t(
+        'استنى دقيقتين وجرّب تاني.',
+        'Wait two minutes and try again.',
+      );
+    }
+    final String unit = minutes <= 10 ? 'دقايق' : 'دقيقة';
+    return l.t(
+      'استنى $minutes $unit وجرّب تاني.',
+      'Wait $minutes minutes and try again.',
+    );
+  }
+
+  /// رسالة الاتصال بالعربي. SocketException واحدة بتطلع لحالات مختلفة:
+  /// مفيش نت خالص، أو النت شغال واسم السيرفر مش بيتحوّل لعنوان (DNS)، أو
+  /// السيرفر نفسه مش بيرد. كل واحدة ليها كلام مختلف، عشان المستخدم ميشوفش
+  /// "مفيش اتصال بالنت" وهو واصل النت.
+  static String connectionError(Object error) {
+    final String text = _connectionText(error).toLowerCase();
+    if (text.contains('host lookup') ||
+        text.contains('name or service not known') ||
+        text.contains('nodename nor servname') ||
+        text.contains('no address associated') ||
+        text.contains('name resolution') ||
+        text.contains('dns')) {
+      return l.t(
+        'الجهاز مش عارف يوصل لسيرفر المزوّد (اسم الموقع مش بيتحوّل لعنوان، '
+            'غالباً مشكلة DNS أو حجب في الشبكة). جرّب شبكة تانية أو بيانات '
+            'الموبايل.',
+        'The device cannot reach the provider server (the host name does not '
+            'resolve, usually a DNS or network block). Try another network or '
+            'mobile data.',
+      );
+    }
+    if (text.contains('network is unreachable') ||
+        text.contains('no route to host') ||
+        text.contains('network is down') ||
+        text.contains('offline')) {
+      return l.t(
+        'الجهاز مش واصل للنت. اتأكد من الواي فاي أو بيانات الموبايل وجرّب تاني.',
+        'The device has no internet connection. Check Wi-Fi or mobile data and '
+            'try again.',
+      );
+    }
+    if (text.contains('connection refused')) {
+      return l.t(
+        'سيرفر المزوّد رفض الاتصال. جرّب تاني بعد شوية.',
+        'The provider server refused the connection. Try again in a little '
+            'while.',
+      );
+    }
+    if (error is SocketException) {
+      return l.t(
+        'مفيش اتصال بسيرفر المزوّد. اتأكد من النت وجرّب تاني.',
+        'There is no connection to the provider server. Check your internet '
+            'and try again.',
+      );
+    }
+    return l.t(
+      'الاتصال بالسيرفر اتقطع قبل ما يرد. جرّب تاني.',
+      'The connection to the server dropped before it replied. Try again.',
+    );
+  }
+
+  /// نص الخطأ من غير أي تنسيق، عشان ندوّر على السبب الحقيقي جواه.
+  static String _connectionText(Object error) {
+    if (error is SocketException) {
+      final String os = error.osError?.message ?? '';
+      return '${error.message} $os';
+    }
+    if (error is http.ClientException) return error.message;
+    return error.toString();
   }
 }
 
@@ -2786,8 +3738,8 @@ class Account {
   Map<String, dynamic> toJson() => <String, dynamic>{'id': id, 'email': email};
 
   static Account? fromJson(Map<String, dynamic> json) {
-    final String email = (json['email'] ?? '') as String;
-    final String id = (json['id'] ?? '') as String;
+    final String email = jsonText(json['email']).trim();
+    final String id = jsonText(json['id']).trim();
     if (email.isEmpty || id.isEmpty) return null;
     return Account(id: id, email: email);
   }
@@ -2825,33 +3777,35 @@ class AuthSession {
       };
 
   static AuthSession? fromJson(Map<String, dynamic> json) {
-    final String a = (json['a'] ?? '') as String;
-    final String u = (json['u'] ?? '') as String;
+    final String a = jsonText(json['a']).trim();
+    final String u = jsonText(json['u']).trim();
     if (a.isEmpty || u.isEmpty) return null;
     return AuthSession(
       accessToken: a,
-      refreshToken: (json['r'] ?? '') as String,
-      expiresAt: (json['e'] ?? 0) as int,
+      refreshToken: jsonText(json['r']),
+      expiresAt: jsonInt(json['e']),
       userId: u,
-      email: (json['m'] ?? '') as String,
+      email: jsonText(json['m']),
     );
   }
 
   /// بيقرا رد الخدمة (access_token, refresh_token, expires_in, user).
   static AuthSession? fromResponse(String body) {
     try {
-      final dynamic d = jsonDecode(body);
-      if (d is! Map<String, dynamic>) return null;
-      final dynamic user = d['user'];
-      final String access = (d['access_token'] ?? '') as String;
-      if (access.isEmpty || user is! Map<String, dynamic>) return null;
-      final int ttl = (d['expires_in'] is num) ? (d['expires_in'] as num).toInt() : 3600;
+      final Map<String, dynamic>? d = jsonMap(jsonDecode(body));
+      if (d == null) return null;
+      final Map<String, dynamic>? user = jsonMap(d['user']);
+      final String access = jsonText(d['access_token']).trim();
+      final String userId = user == null ? '' : jsonText(user['id']).trim();
+      if (access.isEmpty || userId.isEmpty) return null;
+      final int ttl = jsonInt(d['expires_in'], 3600);
       return AuthSession(
         accessToken: access,
-        refreshToken: (d['refresh_token'] ?? '') as String,
-        expiresAt: DateTime.now().millisecondsSinceEpoch + ttl * 1000,
-        userId: (user['id'] ?? '') as String,
-        email: (user['email'] ?? '') as String,
+        refreshToken: jsonText(d['refresh_token']),
+        expiresAt: DateTime.now().millisecondsSinceEpoch +
+            (ttl > 0 ? ttl : 3600) * 1000,
+        userId: userId,
+        email: user == null ? '' : jsonText(user['email']),
       );
     } catch (_) {
       return null;
@@ -2887,6 +3841,9 @@ abstract class AccountAuth {
   Future<AuthSession?> refresh(AuthSession session);
 
   Future<void> signOut(AuthSession session);
+
+  /// بيقفل أي اتصالات مفتوحة. الشاشة بتنده عليه لما تتقفل.
+  void close() {}
 }
 
 /// حساب بإيميل وباسورد عن طريق واجهة Supabase Auth (REST). الإيميل هنا
@@ -2920,7 +3877,9 @@ class EmailPasswordAuth implements AccountAuth {
       );
     }
     final String? bad = ChatApi.urlProblem(_url);
-    if (bad != null) throw AppError(bad);
+    if (bad != null) {
+        throw AppError(bad, rejection: const KeyRejection(KeyRejectReason.wrongUrl));
+      }
     final http.Request request = http.Request('POST', Uri.parse('$_url$path'))
       ..followRedirects = false
       ..maxRedirects = 0
@@ -2944,12 +3903,12 @@ class EmailPasswordAuth implements AccountAuth {
       rethrow;
     } on TimeoutException {
       throw AppError(l.t('الخدمة ماردتش في وقت معقول. جرّب تاني.', 'The service did not answer in time. Try again.'));
-    } on SocketException {
-      throw AppError(l.t('مفيش اتصال بالنت. اتأكد من الشبكة وجرّب تاني.', 'No internet connection. Check your network and try again.'));
+    } on SocketException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
     } on HandshakeException {
       throw AppError(l.t('الاتصال مش آمن. جرّب تاني.', 'The connection is not secure. Try again.'));
-    } on http.ClientException {
-      throw AppError(l.t('الاتصال اتقطع قبل ما يرد. جرّب تاني.', 'The connection dropped before the reply. Try again.'));
+    } on http.ClientException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
     }
   }
 
@@ -3062,6 +4021,15 @@ class EmailPasswordAuth implements AccountAuth {
       // الخروج المحلي بيتم في كل الأحوال.
     }
   }
+
+  @override
+  void close() {
+    try {
+      _client.close();
+    } catch (_) {
+      // خلاص.
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3099,7 +4067,7 @@ class DevicePhotoPicker implements PhotoPicker {
       );
       if (file == null) return null;
       final Uint8List bytes = await file.readAsBytes();
-      return checkPhoto(bytes, file.name);
+      return checkPhoto(bytes, file.name, mimeType: file.mimeType);
     } on AppError {
       rethrow;
     } catch (_) {
@@ -3110,8 +4078,17 @@ class DevicePhotoPicker implements PhotoPicker {
   }
 }
 
+/// الأنواع اللي المزوّدين بيقبلوها فعلاً. أي نوع تاني بيترفض هنا برسالة
+/// عربي واضحة، بدل ما المزوّد يرفض الطلب بعد ما الصورة تتبعت.
+const Set<String> kPhotoMimes = <String>{
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+};
+
 /// بيتأكد من حجم الصورة ونوعها.
-PickedPhoto checkPhoto(Uint8List bytes, String name) {
+PickedPhoto checkPhoto(Uint8List bytes, String name, {String? mimeType}) {
   if (bytes.isEmpty) {
     throw AppError(l.t('الصورة فاضية.', 'The image is empty.'));
   }
@@ -3120,11 +4097,28 @@ PickedPhoto checkPhoto(Uint8List bytes, String name) {
       l.t('الصورة كبيرة أوي. اختار صورة أصغر.', 'The image is too large. Pick a smaller one.'),
     );
   }
+  final String declared = (mimeType ?? '').trim().toLowerCase();
   final String lower = name.toLowerCase();
-  String mime = 'image/jpeg';
-  if (lower.endsWith('.png')) mime = 'image/png';
-  if (lower.endsWith('.webp')) mime = 'image/webp';
-  if (lower.endsWith('.gif')) mime = 'image/gif';
+  String mime = '';
+  if (kPhotoMimes.contains(declared)) {
+    mime = declared;
+  } else if (lower.endsWith('.png')) {
+    mime = 'image/png';
+  } else if (lower.endsWith('.webp')) {
+    mime = 'image/webp';
+  } else if (lower.endsWith('.gif')) {
+    mime = 'image/gif';
+  } else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    mime = 'image/jpeg';
+  }
+  if (mime.isEmpty) {
+    throw AppError(
+      l.t(
+        'نوع الصورة ده مش مدعوم. اختار صورة JPG أو PNG أو WebP أو GIF.',
+        'This image type is not supported. Pick a JPG, PNG, WebP or GIF image.',
+      ),
+    );
+  }
   return PickedPhoto(bytes, mime);
 }
 
@@ -3191,6 +4185,19 @@ final RegExp _fileMarker = RegExp(
   caseSensitive: false,
 );
 
+/// ذاكرة صغيرة لنتيجة تحليل الرد. الشات بيعيد بناء الرسايل كتير (كل تغيير
+/// حالة)، وتحليل نفس النص كل مرة بيتعب الشاشة على المحادثات الطويلة.
+final Map<String, List<ReplyPart>> _partsCache = <String, List<ReplyPart>>{};
+
+List<ReplyPart> replyParts(String text) {
+  final List<ReplyPart>? hit = _partsCache[text];
+  if (hit != null) return hit;
+  final List<ReplyPart> parts = parseReply(text);
+  if (_partsCache.length >= 120) _partsCache.clear();
+  _partsCache[text] = parts;
+  return parts;
+}
+
 /// بيقسّم رد الموديل لنص وملفات كود (بلوكات ```). مش بيشغّل ولا بيجمّع حاجة.
 /// اسم الملف بيتاخد من: سطر قبل البلوك، أو تعليق "file:" أول البلوك، أو نص بعد اللغة.
 List<ReplyPart> parseReply(String text) {
@@ -3204,9 +4211,11 @@ List<ReplyPart> parseReply(String text) {
     final String info = (m.group(2) ?? '').trim();
     String body = m.group(3) ?? '';
     String name = '';
-    final RegExpMatch? titled =
-        RegExp(r'(?:title|file|filename)\s*=\s*.?([\w./\\\-]+)')
-            .firstMatch(info);
+    // علامة التنصيص اللي بعد = اختيارية. قبل كده كانت بتاكل أول حرف من
+    // اسم الملف لما الموديل يكتب title=main.dart من غير علامات.
+    final RegExpMatch? titled = RegExp(
+      r'''(?:title|file|filename)\s*=\s*["']?([\w./\\\-]+)''',
+    ).firstMatch(info);
     if (titled != null) {
       name = titled.group(1)!;
     } else if (RegExp(r'^[\w./\\\-]+\.[A-Za-z0-9]{1,6}$').hasMatch(info)) {
@@ -3269,6 +4278,12 @@ abstract class Voice {
     required double pitch,
     required String voiceName,
   });
+
+  /// بيقفل جلسات الصوت بتاعة الشاشة دي. الافتراضي: يوقف الاستماع والنطق.
+  Future<void> dispose() async {
+    await stopListening();
+    await stopSpeaking();
+  }
 }
 
 class DeviceVoice implements Voice {
@@ -3385,6 +4400,18 @@ class DeviceVoice implements Voice {
       // خلاص.
     }
   }
+
+  @override
+  Future<void> dispose() async {
+    // جلسة الاستماع لازم تتقفل، وإلا المايك بيفضل ماسك بعد ما الشاشة تقفل.
+    try {
+      await _stt.cancel();
+    } catch (_) {
+      // خلاص.
+    }
+    await stopListening();
+    await stopSpeaking();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3393,7 +4420,36 @@ class DeviceVoice implements Voice {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  final AppState state = await AppState.load();
+  // لو شاشة وقعت، المستخدم يشوف كلام مفهوم بدل شاشة فيها استثناء خام.
+  ErrorWidget.builder = (FlutterErrorDetails details) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: Container(
+          color: Colors.black,
+          alignment: Alignment.center,
+          padding: EdgeInsets.all(24),
+          child: Text(
+            'حصلت مشكلة في الشاشة دي. اقفل التطبيق وافتحه تاني.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: Colors.white70, fontSize: 14),
+          ),
+        ),
+      );
+  AppState state;
+  try {
+    state = await AppState.load();
+  } catch (_) {
+    // آخر خطة: التطبيق بيفتح في الذاكرة حتى لو التخزين نفسه وقع.
+    state = AppState(
+      Store(MemoryPrefs()),
+      Settings(),
+      <Chat>[],
+      const Profile(),
+      degraded: true,
+    );
+    try {
+      await state.activateIdentity();
+    } catch (_) {}
+  }
   runApp(JostarikaApp(state: state));
 }
 
@@ -3456,7 +4512,7 @@ class JostarikaApp extends StatelessWidget {
 
   /// الشاشة الأولى: الدخول، وبعده قرار البيانات القديمة، وبعده خطوات أول مرة.
   Widget _home(AccountAuth? auth) {
-    if (!state.canEnter(auth ?? EmailPasswordAuth())) {
+    if (!state.canEnter(auth)) {
       return AuthScreen(state: state, auth: auth);
     }
     if (state.localDataPending) return LocalDataScreen(state: state);
@@ -3534,7 +4590,9 @@ class _GradientState extends State<Gradient>
                   ),
                 ),
               ),
-              child ?? SizedBox.shrink(),
+              // الخلفية بتترسم ٦٠ مرة في الثانية؛ الحد ده بيمنعها من إنها
+              // تخلّي الشات كله يتعاد رسمه معاها.
+              RepaintBoundary(child: child ?? SizedBox.shrink()),
             ],
           ),
         );
@@ -3724,7 +4782,7 @@ String formatWhen(DateTime time, {DateTime? now}) {
   final bool today = reference.year == time.year &&
       reference.month == time.month &&
       reference.day == time.day;
-  if (today) return 'النهاردة $clock';
+  if (today) return l.t('النهاردة $clock', 'Today $clock');
   return '${two(time.day)}/${two(time.month)} $clock';
 }
 
@@ -3758,13 +4816,21 @@ class _ChatScreenState extends State<ChatScreen> {
   final TextEditingController _input = TextEditingController();
   final ScrollController _scroll = ScrollController();
   final Map<int, GlobalKey> _keys = <int, GlobalKey>{};
-  CancelToken? _cancel;
+
+  /// رد شغال، لكل محادثة على حدة. المحادثة اللي فيها رد مش بتقبل رد تاني،
+  /// فالدوس مرتين على الإرسال بيبعت رسالة واحدة. والمحادثة التانية بتقدر
+  /// تسأل عادي والرد بيروح لمكانه.
+  final Map<String, CancelToken> _turns = <String, CancelToken>{};
+
+  /// الخطأ والملاحظة لكل محادثة، عشان رد فشل في محادثة مايظهرش في غيرها.
+  final Map<String, String> _errorByChat = <String, String>{};
+  final Map<String, String> _noteByChat = <String, String>{};
+  final Map<String, KeyRejection> _rejectionByChat = <String, KeyRejection>{};
+
   String _chatId = '';
-  bool _sending = false;
   bool _listening = false;
   bool _learning = false;
-  String? _error;
-  String? _note;
+  bool _startingChat = false;
   int? _editing;
   String? _clip;
   String _dismissedClip = '';
@@ -3774,16 +4840,21 @@ class _ChatScreenState extends State<ChatScreen> {
   bool get _muted => _state.settings.muted;
   bool get _handsFree => _state.handsFree;
 
+  /// معرّف المحادثة المفتوحة دلوقتي.
+  String get _openChatId => _state.chat?.id ?? '';
+
+  /// فيه رد شغال في المحادثة المفتوحة؟
+  bool get _sending => _turns.containsKey(_openChatId);
+  String? get _error => _errorByChat[_openChatId];
+  String? get _note => _noteByChat[_openChatId];
+  KeyRejection? get _rejection => _rejectionByChat[_openChatId];
+
   @override
   void initState() {
     super.initState();
+    _chatId = _openChatId;
     _state.addListener(_onState);
-    if (_state.chat == null) {
-      WidgetsBinding.instance.addPostFrameCallback((Duration _) {
-        if (!mounted) return;
-        if (_state.chat == null) _state.startChat();
-      });
-    }
+    _ensureChat();
     WidgetsBinding.instance.addPostFrameCallback((Duration _) {
       if (!mounted) return;
       unawaited(_applyVoice());
@@ -3795,10 +4866,21 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     _state.removeListener(_onState);
+    // أي رد لسه شغال بيتلغي: مفيش شاشة هتستقبله، ومفيش setState على State ميت.
+    for (final CancelToken token in _turns.values) {
+      token.cancel();
+    }
+    _turns.clear();
+    if (widget.api == null) _api.close();
+    if (widget.voice == null) {
+      unawaited(_voice.dispose());
+    } else {
+      unawaited(_voice.stopListening());
+      unawaited(_voice.stopSpeaking());
+    }
     _input.dispose();
     _scroll.dispose();
-    unawaited(_voice.stopListening());
-    unawaited(_voice.stopSpeaking());
+    _keys.clear();
     if (_state.hidden) {
       final AppState state = _state;
       scheduleMicrotask(state.closeHidden);
@@ -3806,23 +4888,63 @@ class _ChatScreenState extends State<ChatScreen> {
     super.dispose();
   }
 
+  /// الشاشة محتاجة محادثة مفتوحة دايماً. لو المحادثة اتمسحت أو الهوية
+  /// اتغيرت، بنفتح واحدة جديدة بدل ما الرسالة تتبعت في الفراغ.
+  void _ensureChat() {
+    if (_state.chat != null || _startingChat) return;
+    _startingChat = true;
+    WidgetsBinding.instance.addPostFrameCallback((Duration _) {
+      _startingChat = false;
+      if (!mounted) return;
+      if (_state.chat == null) _state.startChat();
+    });
+  }
+
   void _onState() {
-    _jumpToFocus();
     if (!mounted) return;
-    // لو الموديل اتغير لموديل بيقبل صور، رسالة التحذير القديمة مالهاش لازمة.
-    if (_error == kNoVisionMessage() && _state.settings.activeVision) {
-      setState(() => _error = null);
+    final String chatId = _openChatId;
+    bool changed = false;
+    if (chatId != _chatId) {
+      _chatId = chatId;
+      // مفاتيح الرسايل وعرض الكليبورد بتاع المحادثة اللي قبلها مالهاش لازمة.
+      _keys.clear();
+      _clip = null;
+      if (_editing != null) {
+        _editing = null;
+      }
+      changed = true;
     }
-    // التعديل بيتلغي لو الشات اتغير أو الرسالة اللي كنا بنعدلها مش موجودة.
+    // التعديل بيتلغي لو الرسالة اللي كنا بنعدلها مش موجودة.
     final int? editing = _editing;
-    final String chatId = _state.chat?.id ?? '';
-    if (editing != null &&
-        (chatId != _chatId || editing >= _messages.length)) {
-      _chatId = chatId;
-      setState(() => _editing = null);
-    } else {
-      _chatId = chatId;
+    if (editing != null && editing >= _messages.length) {
+      _editing = null;
+      changed = true;
     }
+    // لو الموديل اتغير لموديل بيقبل صور، تحذير الصور مالهاش لازمة.
+    final String? error = _errorByChat[chatId];
+    if (error != null &&
+        error == kNoVisionMessage() &&
+        _state.settings.activeVision) {
+      _errorByChat.remove(chatId);
+      changed = true;
+    }
+    if (changed) setState(() {});
+    _jumpToFocus();
+    _ensureChat();
+  }
+
+  /// بتحط رسالة خطأ للمحادثة المفتوحة، أو بتشيلها بـnull.
+  void _setError(String? text) {
+    if (!mounted) return;
+    final String chatId = _openChatId;
+    setState(() {
+      _rejectionByChat.remove(chatId);
+      if (text == null) {
+        _errorByChat.remove(chatId);
+      } else {
+        _errorByChat[chatId] = text;
+      }
+    });
   }
 
   /// بيروح للرسالة اللي جاية من البحث.
@@ -3892,7 +5014,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_sending) return;
     // بنتأكد من الموديل الشغال قبل ما نفتح المعرض أصلاً.
     if (!_state.settings.activeVision) {
-      setState(() => _error = kNoVisionMessage());
+      _setError(kNoVisionMessage());
       return;
     }
     try {
@@ -3900,133 +5022,210 @@ class _ChatScreenState extends State<ChatScreen> {
       if (!mounted || photo == null) return;
       setState(() {
         _pending = photo;
-        _error = null;
+        _errorByChat.remove(_openChatId);
       });
     } on AppError catch (error) {
-      if (!mounted) return;
-      setState(() => _error = error.message);
+      _setError(error.message);
+    } catch (_) {
+      _setError(
+        l.t(
+          'مقدرتش أفتح المعرض. جرّب تاني.',
+          'Could not open the gallery. Try again.',
+        ),
+      );
+    }
+  }
+
+  /// بتشغّل دور واحد (رسالة وردها) في المحادثة المفتوحة. بترجع فوراً لو فيه
+  /// دور شغال في نفس المحادثة، والحجز بيحصل قبل أي انتظار عشان الدوس مرتين
+  /// ميبعتش مرتين.
+  Future<void> _turn(
+    Future<void> Function(CancelToken token, int epoch, String chatId) work,
+  ) async {
+    final String chatId = _openChatId;
+    if (chatId.isEmpty || _turns.containsKey(chatId)) return;
+    final CancelToken token = CancelToken();
+    _turns[chatId] = token;
+    final int epoch = _state.epoch;
+    if (mounted) {
+      setState(() {
+        _errorByChat.remove(chatId);
+        _noteByChat.remove(chatId);
+        _rejectionByChat.remove(chatId);
+      });
+    }
+    try {
+      await work(token, epoch, chatId);
+    } on StoppedException {
+      if (mounted) {
+        setState(
+          () => _noteByChat[chatId] = l.t('الرد اتوقف.', 'Reply stopped.'),
+        );
+      }
+    } on AppError catch (error) {
+      if (mounted) {
+        setState(() {
+          _errorByChat[chatId] = error.message;
+          if (error.rejection == null) {
+            _rejectionByChat.remove(chatId);
+          } else {
+            _rejectionByChat[chatId] = error.rejection!;
+          }
+        });
+      }
+      await _dropHandsFree();
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _errorByChat[chatId] = l.t(
+            'حصلت مشكلة مش متوقعة. جرّب تاني.',
+            'Something unexpected happened. Try again.',
+          ),
+        );
+      }
+      await _dropHandsFree();
+    } finally {
+      _turns.remove(chatId);
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// الوضع الصوتي بيتقفل لو الرد فشل، عشان مايفضلش مستني رد مش جاي.
+  Future<void> _dropHandsFree() async {
+    if (!_state.handsFree) return;
+    try {
+      await _state.setHandsFree(false);
+    } catch (_) {
+      // الحفظ فشل، لكن الحالة في الذاكرة اتغيرت خلاص.
     }
   }
 
   Future<void> _send([String? preset]) async {
+    final String chatId = _openChatId;
+    if (chatId.isEmpty || _turns.containsKey(chatId)) return;
     String text = (preset ?? _input.text).trim();
     final PickedPhoto? photo = preset == null ? _pending : null;
-    if ((text.isEmpty && photo == null) || _sending) return;
-    if (photo != null && _editing == null) {
+    if (text.isEmpty && photo == null) return;
+    final int? editing = _editing;
+    if (photo != null && editing == null) {
       if (!_state.settings.activeVision) {
         // مفيش إرسال. الصورة بتفضل مرفقة لحد ما يغيّر النموذج.
-        setState(() => _error = kNoVisionMessage());
+        _setError(kNoVisionMessage());
         return;
       }
       if (text.isEmpty) text = l.t('اشرحلي الصورة دي.', 'Describe this image.');
     }
     if (text.isEmpty) return;
+    if (text.length > kMaxMessageChars) {
+      _setError(
+        l.t(
+          'الرسالة طويلة أوي (${text.length} حرف، والحد $kMaxMessageChars). اقسمها لجزئين، أو حط النص في الكليبورد واستخدم "لخص".',
+          'This message is too long (${text.length} characters, the limit is $kMaxMessageChars). Split it, or put the text on the clipboard and use "Summarize".',
+        ),
+      );
+      return;
+    }
     if (preset == null) _input.clear();
-    final int? editing = _editing;
     if (editing != null) {
       setState(() {
         _editing = null;
         _pending = null;
       });
-      await _state.editMessage(editing, text);
-      _scrollEnd();
-      await _reply();
+      await _turn((CancelToken token, int epoch, String id) async {
+        await _state.editMessage(editing, text, chatId: id);
+        if (!mounted || token.cancelled) return;
+        _scrollEnd();
+        await _reply(id, token, epoch);
+      });
       return;
     }
-    if (photo != null) setState(() => _pending = null);
-    await _ask(text, photo: photo);
+    if (photo != null) {
+      if (mounted) setState(() => _pending = null);
+    }
+    await _turn((CancelToken token, int epoch, String id) async {
+      await _state.addMessage(
+        Msg(
+          'user',
+          text,
+          at: DateTime.now(),
+          image: photo?.bytes,
+          imageMime: photo?.mime ?? 'image/jpeg',
+        ),
+        epoch: epoch,
+        chatId: id,
+      );
+      if (!mounted || token.cancelled) return;
+      _scrollEnd();
+      await _reply(id, token, epoch);
+    });
   }
 
-  /// بيضيف رسالة المستخدم وبعدين بيروح يجيب الرد.
-  Future<void> _ask(String text, {PickedPhoto? photo}) async {
-    await _state.addMessage(
-      Msg(
-        'user',
-        text,
-        at: DateTime.now(),
-        image: photo?.bytes,
-        imageMime: photo?.mime ?? 'image/jpeg',
-      ),
-      epoch: _state.epoch,
-    );
-    _scrollEnd();
-    await _reply();
-  }
-
-  String _lastUserText() {
-    for (final Msg m in _messages.reversed) {
-      if (m.fromUser) return m.text;
+  String _lastUserText(List<Msg> messages) {
+    for (final Msg message in messages.reversed) {
+      if (message.fromUser) return message.text;
     }
     return '';
   }
 
-  /// بيطلب الرد على الشات زي ما هو.
-  Future<void> _reply() async {
-    final int epoch = _state.epoch;
-    final CancelToken cancel = CancelToken();
-    _cancel = cancel;
-    setState(() {
-      _error = null;
-      _note = null;
-      _sending = true;
-    });
-    try {
-      final Reply reply = await _api.ask(
-        settings: _state.settings,
-        messages: _messages,
-        system: _state.systemInstruction,
-        attachImages: true,
-        cancel: cancel,
-      );
-      // الهوية اتغيرت والرد ده بتاع حد تاني: مبيتكتبش ومبيتقالش.
-      if (!mounted || _state.epoch != epoch || cancel.cancelled) return;
-      final String shown = cleanReply(reply.text, userText: _lastUserText());
-      await _state.addMessage(Msg('model', shown, at: DateTime.now()), epoch: epoch);
-      if (!mounted || _state.epoch != epoch) return;
-      setState(() => _note = reply.note);
-      _scrollEnd();
-      if (!_muted) await _voice.speak(shown);
-      unawaited(_learn(epoch));
-      if (_handsFree) unawaited(_listenOnce());
-    } on StoppedException {
-      // المستخدم وقّف الرد: مفيش رسالة بتتضاف ومفيش خطأ بيتعرض.
-    } on AppError catch (error) {
-      if (!mounted) return;
-      setState(() => _error = error.message);
-      if (_handsFree) await _state.setHandsFree(false);
-    } catch (error) {
-      if (!mounted) return;
-      setState(() => _error = l.t('حصلت مشكلة مش متوقعة. جرّب تاني.', 'Something unexpected happened. Try again.'));
-      if (_handsFree) await _state.setHandsFree(false);
-    } finally {
-      if (identical(_cancel, cancel)) _cancel = null;
-      if (mounted && _sending) setState(() => _sending = false);
+  /// بيطلب الرد على المحادثة [chatId] زي ما كانت في لحظة الإرسال، وبيكتب
+  /// الرد فيها بالظبط حتى لو المستخدم فتح محادثة تانية في النص.
+  Future<void> _reply(String chatId, CancelToken cancel, int epoch) async {
+    final List<Msg> snapshot =
+        ChatApi.context(List<Msg>.of(_state.messagesOf(chatId)));
+    final String userText = _lastUserText(snapshot);
+    final Reply reply = await _api.ask(
+      settings: _state.settings,
+      messages: snapshot,
+      system: _state.systemInstructionFor(chatId),
+      attachImages: true,
+      cancel: cancel,
+    );
+    // الهوية اتغيرت أو الرد اتلغى: مبيتكتبش ومبيتقالش.
+    if (!mounted || _state.epoch != epoch || cancel.cancelled) return;
+    final String shown = cleanReply(reply.text, userText: userText);
+    await _state.addMessage(
+      Msg('model', shown, at: DateTime.now()),
+      epoch: epoch,
+      chatId: chatId,
+    );
+    if (!mounted || _state.epoch != epoch) return;
+    if (reply.note != null) {
+      setState(() => _noteByChat[chatId] = reply.note!);
     }
+    _scrollEnd();
+    if (!_muted) await _voice.speak(shown);
+    if (!mounted || _state.epoch != epoch) return;
+    unawaited(_learn(epoch, chatId));
+    if (_handsFree) unawaited(_listenOnce());
   }
 
-  /// بيوقف الرد اللي بيتكتب دلوقتي. الطلب بيتم رميه، ومفيش رسالة بتتضاف.
+  /// بيوقف الرد اللي بيتولد في المحادثة المفتوحة. الدوس مرتين مش بيضر.
   void _stop() {
-    final CancelToken? cancel = _cancel;
-    if (cancel == null && !_sending) return;
-    cancel?.cancel();
+    final String chatId = _openChatId;
+    final CancelToken? cancel = _turns[chatId];
+    if (cancel == null) return;
+    cancel.cancel();
     unawaited(_voice.stopSpeaking());
     if (!mounted) return;
-    setState(() {
-      _sending = false;
-      _note = l.t('الرد اتوقف.', 'Reply stopped.');
-    });
+    setState(() => _noteByChat[chatId] = l.t('الرد اتوقف.', 'Reply stopped.'));
   }
 
   /// بعد كل رد: نسأل الموديل لو فيه حقيقة جديدة عن المستخدم نحفظها.
-  Future<void> _learn([int? epoch]) async {
-    if (_learning || _state.hidden) return;
-    if (_messages.length < 4) return;
+  /// بنبعت آخر شوية رسايل بس، والرد اللي مش من المحادثة دي مبيتعلمش منها.
+  Future<void> _learn(int epoch, String chatId) async {
+    if (_learning || _state.hidden || chatId == kHiddenChatId) return;
+    if (_state.epoch != epoch) return;
+    final List<Msg> all = _state.messagesOf(chatId);
+    if (all.length < 4) return;
+    final List<Msg> recent =
+        all.length > 8 ? all.sublist(all.length - 8) : List<Msg>.of(all);
     _learning = true;
     try {
       final List<String> facts = await _api.facts(
         settings: _state.settings,
-        messages: _messages,
+        messages: recent,
       );
+      if (!mounted || _state.epoch != epoch) return;
       if (facts.isNotEmpty) await _state.mergeFacts(facts);
     } catch (_) {
       // الذاكرة ميزة إضافية: لو فشلت مش بنزعج المستخدم.
@@ -4037,26 +5236,30 @@ class _ChatScreenState extends State<ChatScreen> {
 
   // ------------------------------ الصوت ------------------------------
 
+  /// الكلام اللي بيتحول لنص بيتكتب في الكبسولة من غير setState، عشان
+  /// الشاشة ما تتبنيش من الأول مع كل كلمة جزئية.
+  void _onSpeech(String text, bool isFinal) {
+    if (!mounted) return;
+    _input.text = text;
+    _input.selection = TextSelection.collapsed(offset: text.length);
+    if (!isFinal) return;
+    setState(() => _listening = false);
+    unawaited(_send(text));
+  }
+
   Future<void> _listenOnce() async {
     if (!_handsFree) return;
-    final bool ok = await _voice.startListening((String text, bool isFinal) {
-      if (!mounted) return;
-      setState(() {
-        _input.text = text;
-        _input.selection = TextSelection.collapsed(offset: text.length);
-      });
-      if (isFinal) {
-        setState(() => _listening = false);
-        unawaited(_send(text));
-      }
-    });
+    final bool ok = await _voice.startListening(_onSpeech);
     if (!mounted) return;
     if (!ok) {
       setState(() {
-        _error = l.t('المايك مش متاح. اتأكد إن التطبيق واخد صلاحية المايك.', 'Microphone unavailable. Make sure the app has the mic permission.');
         _listening = false;
+        _errorByChat[_openChatId] = l.t(
+          'المايك مش متاح. اتأكد إن التطبيق واخد صلاحية المايك.',
+          'Microphone unavailable. Make sure the app has the mic permission.',
+        );
       });
-      await _state.setHandsFree(false);
+      await _dropHandsFree();
       return;
     }
     setState(() => _listening = true);
@@ -4072,23 +5275,16 @@ class _ChatScreenState extends State<ChatScreen> {
       if (mounted) setState(() => _listening = false);
       return;
     }
-    setState(() => _error = null);
-    final bool ok = await _voice.startListening((String text, bool isFinal) {
-      if (!mounted) return;
-      setState(() {
-        _input.text = text;
-        _input.selection = TextSelection.collapsed(offset: text.length);
-      });
-      if (isFinal) {
-        setState(() => _listening = false);
-        unawaited(_send(text));
-      }
-    });
+    _setError(null);
+    final bool ok = await _voice.startListening(_onSpeech);
     if (!mounted) return;
     if (!ok) {
       setState(() {
-        _error = l.t('المايك مش متاح. اتأكد إن التطبيق واخد صلاحية المايك.', 'Microphone unavailable. Make sure the app has the mic permission.');
         _listening = false;
+        _errorByChat[_openChatId] = l.t(
+          'المايك مش متاح. اتأكد إن التطبيق واخد صلاحية المايك.',
+          'Microphone unavailable. Make sure the app has the mic permission.',
+        );
       });
       return;
     }
@@ -4193,50 +5389,47 @@ class _ChatScreenState extends State<ChatScreen> {
     if (text.trim().isEmpty || _sending) return;
     final bool arabic = RegExp(r'[\u0600-\u06FF]').hasMatch(text);
     final String target = arabic ? 'الإنجليزي' : 'العربي';
-    await _ask(
+    await _send(
       'ترجم الرسالة دي لل$target، وحط الترجمة بس من غير شرح:\n\n${text.trim()}',
     );
   }
 
   /// تلخيص نص طويل، وبيتقسّم لوحده لو أطول من طلب واحد.
   Future<void> _summarize(String text) async {
-    if (text.trim().isEmpty || _sending) return;
-    setState(() {
-      _clip = null;
-      _error = null;
-      _sending = true;
-    });
-    await _state.addMessage(
-      Msg('user', l.t('لخص النص الطويل ده في نقاط', 'Summarize this long text in points'), at: DateTime.now()),
-    );
-    _scrollEnd();
-    try {
+    if (text.trim().isEmpty) return;
+    final String chatId = _openChatId;
+    if (chatId.isEmpty || _turns.containsKey(chatId)) return;
+    if (mounted) setState(() => _clip = null);
+    await _turn((CancelToken token, int epoch, String id) async {
+      await _state.addMessage(
+        Msg(
+          'user',
+          l.t('لخص النص الطويل ده في نقاط', 'Summarize this long text in points'),
+          at: DateTime.now(),
+        ),
+        epoch: epoch,
+        chatId: id,
+      );
+      if (!mounted || token.cancelled) return;
+      _scrollEnd();
       final String summary = cleanReply(
         await _api.summarize(
           settings: _state.settings,
           text: text,
-          system: _state.systemInstruction,
+          system: _state.systemInstructionFor(id),
+          cancel: token,
         ),
       );
-      if (!mounted) return;
-      await _state.addMessage(Msg('model', summary, at: DateTime.now()));
-      if (!mounted) return;
-      setState(() => _sending = false);
+      if (!mounted || _state.epoch != epoch || token.cancelled) return;
+      await _state.addMessage(
+        Msg('model', summary, at: DateTime.now()),
+        epoch: epoch,
+        chatId: id,
+      );
+      if (!mounted || _state.epoch != epoch) return;
       _scrollEnd();
       if (!_muted) await _voice.speak(summary);
-    } on AppError catch (error) {
-      if (!mounted) return;
-      setState(() {
-        _error = error.message;
-        _sending = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _error = l.t('مقدرتش ألخص النص. جرّب تاني.', 'Could not summarize that text. Try again.');
-        _sending = false;
-      });
-    }
+    });
   }
 
   // ------------------------------ الشاشات ------------------------------
@@ -4434,22 +5627,26 @@ class _ChatScreenState extends State<ChatScreen> {
               Expanded(
                 child: _messages.isEmpty
                     ? SizedBox.shrink()
-                    : ListView(
+                    // builder مش children: الرسايل الطويلة مش بتتبني كلها في
+                    // كل مرة، واللي بره الشاشة مبيتبنيش خالص.
+                    : ListView.builder(
                         controller: _scroll,
                         padding: EdgeInsets.fromLTRB(14, 10, 14, 10),
-                        children: <Widget>[
-                          for (int index = 0;
-                              index < _messages.length;
-                              index++)
-                            KeyedSubtree(
-                              key: _keyFor(index),
-                              child: Bubble(
-                                message: _messages[index],
-                                highlight: index == _state.focusIndex,
-                                onLongPress: () => _messageMenu(index),
-                              ),
+                        itemCount: _messages.length,
+                        itemBuilder: (BuildContext context, int index) {
+                          final List<Msg> messages = _messages;
+                          if (index >= messages.length) {
+                            return SizedBox.shrink();
+                          }
+                          return KeyedSubtree(
+                            key: _keyFor(index),
+                            child: Bubble(
+                              message: messages[index],
+                              highlight: index == _state.focusIndex,
+                              onLongPress: () => _messageMenu(index),
                             ),
-                        ],
+                          );
+                        },
                       ),
               ),
               if (_sending)
@@ -4483,20 +5680,27 @@ class _ChatScreenState extends State<ChatScreen> {
                   padding: EdgeInsets.fromLTRB(18, 0, 18, 6),
                   child: Column(
                     children: <Widget>[
-                      Text(
-                        _error!,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(color: scheme.error, fontSize: 12),
-                      ),
-                      if (_error == kNoVisionMessage())
-                        TextButton(
-                          key: const Key('pickVisionModel'),
-                          onPressed: _openModels,
-                          child: Text(
-                            l.t('غيّر النموذج', 'Change the model'),
-                            style: TextStyle(fontSize: 12),
-                          ),
+                      if (_rejection != null)
+                        KeyRejectCard(
+                          rejection: _rejection!,
+                          onOpenModels: _openModels,
+                        )
+                      else ...<Widget>[
+                        Text(
+                          _error!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: scheme.error, fontSize: 12),
                         ),
+                        if (_error == kNoVisionMessage())
+                          TextButton(
+                            key: const Key('pickVisionModel'),
+                            onPressed: _openModels,
+                            child: Text(
+                              l.t('غيّر النموذج', 'Change the model'),
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                      ],
                     ],
                   ),
                 )
@@ -4517,6 +5721,19 @@ class _ChatScreenState extends State<ChatScreen> {
                     textAlign: TextAlign.center,
                     style:
                         TextStyle(color: Colors.white38, fontSize: 11),
+                  ),
+                ),
+              if (_state.degraded && _error == null)
+                Padding(
+                  padding: EdgeInsets.fromLTRB(18, 0, 18, 6),
+                  child: Text(
+                    l.t(
+                      'التخزين على الموبايل مش شغال دلوقتي، فاللي بتكتبه مش هيتحفظ بعد ما تقفل التطبيق.',
+                      'Storage on this phone is not working right now, so what you write will not be kept after you close the app.',
+                    ),
+                    key: const Key('degradedStorage'),
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white38, fontSize: 11),
                   ),
                 ),
               if (_handsFree)
@@ -4553,8 +5770,8 @@ class _ChatScreenState extends State<ChatScreen> {
                         Expanded(
                           child: Text(
                             l.t(
-                              'في الكليبورد نص: ${_clip!.replaceAll('\n', ' ').substring(0, math.min(40, _clip!.length))}…',
-                              'Clipboard: ${_clip!.replaceAll('\n', ' ').substring(0, math.min(40, _clip!.length))}…',
+                              'في الكليبورد نص: ${clipText(_clip!.replaceAll('\n', ' '), 40)}',
+                              'Clipboard: ${clipText(_clip!.replaceAll('\n', ' '), 40)}',
                             ),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -4568,7 +5785,9 @@ class _ChatScreenState extends State<ChatScreen> {
                           onPressed: () {
                             final String text = _clip!;
                             _dismissClip();
-                            unawaited(_ask('اشرح النص ده بالتفصيل:\n\n$text'));
+                            unawaited(
+                              _send('اشرح النص ده بالتفصيل:\n\n$text'),
+                            );
                           },
                           child: Text(l.t('اشرح', 'Explain')),
                         ),
@@ -4627,6 +5846,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             key: const Key('pendingImage'),
                             height: 72,
                             width: 72,
+                            cacheWidth: 216,
                             fit: BoxFit.cover,
                           ),
                         ),
@@ -4785,6 +6005,8 @@ class Bubble extends StatelessWidget {
               message.image!,
               key: const Key('bubbleImage'),
               width: 220,
+              // الصورة بتتفك بحجم العرض بس، مش بحجمها الأصلي.
+              cacheWidth: 660,
               fit: BoxFit.cover,
               errorBuilder: (BuildContext c, Object e, StackTrace? s) =>
                   Text(l.t('الصورة مش بتتعرض.', 'The image cannot be shown.'), style: style),
@@ -4803,8 +6025,9 @@ class Bubble extends StatelessWidget {
         ),
       );
     }
-    final List<ReplyPart> parts =
-        message.fromUser ? <ReplyPart>[ReplyPart.text(message.text)] : parseReply(message.text);
+    final List<ReplyPart> parts = message.fromUser
+        ? <ReplyPart>[ReplyPart.text(message.text)]
+        : replyParts(message.text);
     bool anyCode = false;
     for (final ReplyPart part in parts) {
       if (part.isCode) {
@@ -5111,7 +6334,9 @@ class ChatsSheet extends StatelessWidget {
             ListTile(
               leading: Icon(Icons.chat_bubble_outline),
               title: Text(
-                chat.title,
+                chat.title == kNewChatTitle
+                    ? l.t(kNewChatTitle, 'New chat')
+                    : chat.title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
               ),
@@ -5221,10 +6446,27 @@ class _MemoryScreenState extends State<MemoryScreen> {
       .toList();
 
   Future<void> _save() async {
+    if (_saving) return;
     setState(() => _saving = true);
-    await widget.state.saveProfile(
-      Profile(name: _name.text.trim(), notes: _lines),
-    );
+    try {
+      await widget.state.saveProfile(
+        Profile(name: _name.text.trim(), notes: _lines),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            l.t(
+              'الذاكرة ماتحفظتش على الجهاز. جرّب تاني.',
+              'The memory was not saved on the device. Try again.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
     if (!mounted) return;
     setState(() => _saving = false);
     ScaffoldMessenger.of(context).showSnackBar(
@@ -5252,7 +6494,22 @@ class _MemoryScreenState extends State<MemoryScreen> {
       ),
     );
     if (ok != true) return;
-    await widget.state.clearProfile();
+    try {
+      await widget.state.clearProfile();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            l.t(
+              'الذاكرة ماتمسحتش من الجهاز. جرّب تاني.',
+              'The memory was not cleared on the device. Try again.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
     if (!mounted) return;
     _name.clear();
     _notes.clear();
@@ -5318,7 +6575,9 @@ class PromptsSheet extends StatelessWidget {
 
   Future<void> _edit(BuildContext context, {int? index}) async {
     final TextEditingController controller = TextEditingController(
-      text: index == null ? '' : state.settings.prompts[index],
+      text: index == null || index >= state.settings.prompts.length
+          ? ''
+          : state.settings.prompts[index],
     );
     final String? value = await showDialog<String>(
       context: context,
@@ -5608,6 +6867,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
   bool _saving = false;
   bool _testing = false;
   String? _error;
+  KeyRejection? _rejection;
   String? _tested;
 
   @override
@@ -5621,8 +6881,16 @@ class _AddModelScreenState extends State<AddModelScreen> {
     if (mounted && !_visionTouched) setState(() {});
   }
 
+  /// المفتاح بيتكتب حرف حرف. بنعيد بناء الشاشة بس لما تنبيه شكل المفتاح
+  /// يتغير، مش مع كل حرف.
+  String? _keyGuess;
+
   void _keyChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final String? guess = vendorForKey(_key.text);
+    if (guess == _keyGuess) return;
+    _keyGuess = guess;
+    setState(() {});
   }
 
   /// القيمة اللي بتتحفظ: null معناها "احسبها من المزوّد والاسم" لحد ما
@@ -5642,6 +6910,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
   void dispose() {
     _model.removeListener(_modelChanged);
     _key.removeListener(_keyChanged);
+    if (widget.api == null) _api.close();
     _name.dispose();
     _url.dispose();
     _model.dispose();
@@ -5735,9 +7004,10 @@ class _AddModelScreenState extends State<AddModelScreen> {
   Provider _draft() => Provider(
         name: _name.text.trim().isEmpty ? _vendor.label : _name.text.trim(),
         url: _baseUrl,
-        apiKey: _key.text.trim(),
+        apiKey: normalizeKey(_key.text),
         model: _model.text.trim(),
         kind: _vendor.kind,
+        vendor: _vendor.id,
       );
 
   Future<void> _test() async {
@@ -5752,6 +7022,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
     setState(() {
       _testing = true;
       _error = null;
+      _rejection = null;
       _tested = null;
     });
     try {
@@ -5765,6 +7036,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
       if (!mounted) return;
       setState(() {
         _error = error.message;
+        _rejection = error.rejection;
         _testing = false;
       });
     } catch (_) {
@@ -5803,6 +7075,17 @@ class _AddModelScreenState extends State<AddModelScreen> {
       if (!mounted) return;
       setState(() {
         _error = error.message;
+        _rejection = error.rejection;
+        _saving = false;
+      });
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = l.t(
+          'النموذج ماتحفظش. جرّب تاني.',
+          'The model was not saved. Try again.',
+        );
         _saving = false;
       });
       return;
@@ -5934,7 +7217,14 @@ class _AddModelScreenState extends State<AddModelScreen> {
           ),
           if (_error != null) ...<Widget>[
             const SizedBox(height: 12),
-            Text(_error!, style: TextStyle(color: scheme.error, fontSize: 13)),
+            if (_rejection != null)
+              KeyRejectCard(
+                rejection: _rejection!,
+                onOpenModels: () => Navigator.of(context).pop(),
+                modelsLabel: l.t('ارجع واختار نموذج تاني', 'Back and pick another model'),
+              )
+            else
+              Text(_error!, style: TextStyle(color: scheme.error, fontSize: 13)),
           ],
           if (_tested != null) ...<Widget>[
             const SizedBox(height: 12),
@@ -6182,6 +7472,12 @@ class AccountTileState extends State<AccountTile> {
   late final AccountAuth _auth = widget.auth ?? EmailPasswordAuth();
 
   @override
+  void dispose() {
+    if (widget.auth == null) _auth.close();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final Account? account = widget.state.account;
     if (account != null) {
@@ -6257,6 +7553,7 @@ class _AuthScreenState extends State<AuthScreen> {
 
   @override
   void dispose() {
+    if (widget.auth == null) _auth.close();
     _email.dispose();
     _pass.dispose();
     _pass2.dispose();
@@ -6287,6 +7584,15 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) return;
       setState(() {
         _error = error.message;
+        _busy = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = l.t(
+          'مقدرتش أدخل دلوقتي. جرّب تاني.',
+          'Could not sign in right now. Try again.',
+        );
         _busy = false;
       });
     }
@@ -6598,6 +7904,24 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   bool get _ready => _name.text.trim().isNotEmpty;
 
+  Future<void> _finish() async {
+    try {
+      await widget.state.finishProfile(name: _name.text, form: _form);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            l.t(
+              'الاسم ماتحفظش على الجهاز. جرّب تاني.',
+              'The name was not saved on the device. Try again.',
+            ),
+          ),
+        ),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -6661,9 +7985,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               const SizedBox(height: 28),
               FilledButton(
                 key: const Key('profileContinue'),
-                onPressed: _ready
-                    ? () => widget.state.finishProfile(name: _name.text, form: _form)
-                    : null,
+                onPressed: _ready ? _finish : null,
                 child: Text(l.t('متابعة', 'Continue')),
               ),
               const SizedBox(height: 14),
@@ -6745,6 +8067,7 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
   @override
   void dispose() {
     widget.state.removeListener(_onState);
+    if (widget.api == null) _api.close();
     _prompt.dispose();
     _model.dispose();
     super.dispose();
@@ -6805,6 +8128,12 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
     } on AppError catch (error) {
       if (!mounted) return;
       setState(() => _error = error.message);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _error = l.t(
+            'مقدرتش أحفظ الصورة. جرّب تاني.',
+            'Could not save the image. Try again.',
+          ));
     }
   }
 
@@ -6990,12 +8319,29 @@ class _InstructionScreenState extends State<InstructionScreen> {
   }
 
   Future<void> _save() async {
+    if (_saving) return;
     setState(() => _saving = true);
     final String value = _text.text.trim();
-    if (value == kDefaultInstruction) {
-      await widget.state.resetInstruction();
-    } else {
-      await widget.state.setInstruction(value);
+    try {
+      if (value == kDefaultInstruction) {
+        await widget.state.resetInstruction();
+      } else {
+        await widget.state.setInstruction(value);
+      }
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            l.t(
+              'التعليمات ماتحفظتش على الجهاز. جرّب تاني.',
+              'The instructions were not saved on the device. Try again.',
+            ),
+          ),
+        ),
+      );
+      return;
     }
     if (!mounted) return;
     setState(() => _saving = false);
@@ -7006,7 +8352,22 @@ class _InstructionScreenState extends State<InstructionScreen> {
   }
 
   Future<void> _reset() async {
-    await widget.state.resetInstruction();
+    try {
+      await widget.state.resetInstruction();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            l.t(
+              'التعليمات ماترجعتش للافتراضي. جرّب تاني.',
+              'The instructions were not reset. Try again.',
+            ),
+          ),
+        ),
+      );
+      return;
+    }
     if (!mounted) return;
     _text.text = kDefaultInstruction;
     setState(() {});
@@ -7063,6 +8424,12 @@ class VoiceScreen extends StatefulWidget {
 
 class _VoiceScreenState extends State<VoiceScreen> {
   late final Voice _voice = widget.voice ?? DeviceVoice();
+
+  @override
+  void dispose() {
+    if (widget.voice == null) unawaited(_voice.dispose());
+    super.dispose();
+  }
   late double _rate = widget.state.settings.rate;
   late double _pitch = widget.state.settings.pitch;
   late String _name = widget.state.settings.voiceName;
@@ -7266,6 +8633,653 @@ class _SearchScreenState extends State<SearchScreen> {
                         },
                       ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// رفض المفتاح أو الموديل: سبب واضح، تفاصيل، وطريق للتصليح
+// ---------------------------------------------------------------------------
+
+/// سبب رفض المفتاح أو الموديل. كل سبب ليه جملة قصيرة في وش الشاشة، وشرح
+/// كامل جوه «معرفة التفاصيل».
+enum KeyRejectReason {
+  invalidKey,
+  noAccess,
+  noCredit,
+  modelUnavailable,
+  quota,
+  wrongUrl,
+  blockedRegion,
+  verificationNeeded,
+}
+
+/// رفض واحد: السبب، ورسالة المزوّد نفسه بعد ما اتشالت منها أي مفاتيح.
+/// الواجهة بتبني منها البلوك اللي بيقف في الشات وفي شاشة إضافة النموذج،
+/// فالشرح واحد في المكانين.
+class KeyRejection {
+  const KeyRejection(
+    this.reason, {
+    this.status,
+    this.providerMessage = '',
+  });
+
+  final KeyRejectReason reason;
+  final int? status;
+
+  /// رسالة المزوّد زي ما جت، بعد [redactSecrets]، ومحدودة الطول.
+  final String providerMessage;
+
+  /// جملة واحدة قصيرة: إيه اللي حصل.
+  String get short {
+    switch (reason) {
+      case KeyRejectReason.invalidKey:
+        return l.t(
+          'المفتاح اترفض: المزوّد مش عارفه أو إنه اتقفل.',
+          'The key was rejected: the provider does not know it, or it was revoked.',
+        );
+      case KeyRejectReason.noAccess:
+        return l.t(
+          'المفتاح اترفض: مش مسموح له يستخدم الحاجة دي.',
+          'The key was rejected: it is not allowed to use this.',
+        );
+      case KeyRejectReason.noCredit:
+        return l.t(
+          'المفتاح اترفض: الحساب اللي وراه مفيش فيه رصيد.',
+          'The key was rejected: the account behind it has no credit.',
+        );
+      case KeyRejectReason.modelUnavailable:
+        return l.t(
+          'الموديل ده مش متاح: الاسم اللي في خانة الموديل مش عند المزوّد.',
+          'That model is not available: the id in the model field is not known to the provider.',
+        );
+      case KeyRejectReason.quota:
+        return l.t(
+          'الحصة خلصت دلوقتي: المزوّد رافض الطلبات مؤقتاً.',
+          'The allowance is used up right now: the provider is refusing requests for now.',
+        );
+      case KeyRejectReason.wrongUrl:
+        return l.t(
+          'الرابط مش مظبوط: مش رابط API سليم، فالمفتاح مش هينفع.',
+          'The URL is wrong: it is not a valid API URL, so the key cannot work.',
+        );
+      case KeyRejectReason.blockedRegion:
+        return l.t(
+          'المفتاح اترفض: المزوّد مش بيسمح بالبلد اللي إنت فيه.',
+          'The key was rejected: the provider does not allow your country.',
+        );
+      case KeyRejectReason.verificationNeeded:
+        return l.t(
+          'المفتاح اترفض: الحساب محتاج توثيق قبل ما يشتغل.',
+          'The key was rejected: the account needs verification before it works.',
+        );
+    }
+  }
+
+  /// اسم السبب بالظبط، زي ما بيتعرض جوه التفاصيل.
+  String get reasonLabel {
+    switch (reason) {
+      case KeyRejectReason.invalidKey:
+        return l.t('مفتاح غلط أو منتهي', 'Invalid key');
+      case KeyRejectReason.noAccess:
+        return l.t('مفيش صلاحية', 'No access');
+      case KeyRejectReason.noCredit:
+        return l.t('مفيش رصيد', 'No credit');
+      case KeyRejectReason.modelUnavailable:
+        return l.t('الموديل مش متاح', 'Model not available');
+      case KeyRejectReason.quota:
+        return l.t('حصة الاستخدام', 'Quota');
+      case KeyRejectReason.wrongUrl:
+        return l.t('رابط غلط', 'Wrong URL');
+      case KeyRejectReason.blockedRegion:
+        return l.t('البلد مش مدعوم', 'Blocked region');
+      case KeyRejectReason.verificationNeeded:
+        return l.t('محتاج توثيق', 'Verification needed');
+    }
+  }
+
+  /// معنى السبب بكلام عادي: ليه حصل، وإيه اللي مش هيحصل.
+  String get meaning {
+    switch (reason) {
+      case KeyRejectReason.invalidKey:
+        return l.t(
+          'المفتاح اتكتب غلط، أو اتلغى من لوحة المزوّد، أو اتقفل. الطلب مبيتمش، ورسالتك مش بتوصل للموديل.',
+          'The key was typed wrong, was revoked from the provider console, or was disabled. The request does not go through, and your message never reaches the model.',
+        );
+      case KeyRejectReason.noAccess:
+        return l.t(
+          'المفتاح صح، بس الحساب مش مسموح له بالموديل ده أو بالخدمة دي. ساعات بيبقى الموديل محتاج تفعيل من لوحة المزوّد.',
+          'The key is valid, but this account is not allowed to use this model or this service. Sometimes the model has to be enabled in the provider console.',
+        );
+      case KeyRejectReason.noCredit:
+        return l.t(
+          'رصيد الحساب خلص أو البطاقة مرفوضة. الاستنى مش هيحل المشكلة، لأن الطلب هيفضل مرفوض لحد ما يبقى في رصيد.',
+          'The account balance is used up or the card was declined. Waiting will not fix it: requests stay refused until there is credit.',
+        );
+      case KeyRejectReason.modelUnavailable:
+        return l.t(
+          'اسم الموديل اللي في خانة «اسم الموديل» مش موجود عند المزوّد ده. ممكن يكون مكتوب غلط، أو اتشال، أو محتاج اسم تاني.',
+          'The id in the model field does not exist at this provider. It may be misspelled, retired, or named differently.',
+        );
+      case KeyRejectReason.quota:
+        return l.t(
+          'المزوّد حاطط حد لعدد الطلبات. الحصة اليومية بترجع لوحدها، والحد السريع بيتحل بالاستنى شوية.',
+          'The provider caps how many requests you can make. A daily allowance comes back on its own; a short burst limit clears after a short wait.',
+        );
+      case KeyRejectReason.wrongUrl:
+        return l.t(
+          'الرابط لازم يبقى رابط الـAPI الكامل وبيبدأ بـhttps:// . التطبيق بيمنع إرسال المفتاح على أي رابط مش سليم.',
+          'The URL has to be the full API URL and start with https://. The app never sends the key to a URL that is not valid.',
+        );
+      case KeyRejectReason.blockedRegion:
+        return l.t(
+          'المزوّد مش بيقبل طلبات من البلد اللي إنت فيه. المفتاح نفسه سليم، بس الخدمة مش متاحة هنا.',
+          'The provider does not accept requests from your country. The key itself is fine; the service is just not available here.',
+        );
+      case KeyRejectReason.verificationNeeded:
+        return l.t(
+          'المزوّد عايز يتأكد من صاحب الحساب (تليفون أو هوية أو بطاقة) قبل ما يسمح بالطلبات.',
+          'The provider wants to confirm the account owner (phone, ID or card) before allowing requests.',
+        );
+    }
+  }
+
+  /// الخطوات اللي المستخدم يعملها. أول خطوة دايماً هي الأقرب.
+  List<String> get steps {
+    switch (reason) {
+      case KeyRejectReason.invalidKey:
+        return <String>[
+          l.t(
+            'افتح «النماذج»، وحدّث المفتاح أو الصقه من جديد من غير مسافات.',
+            'Open Models, then update the key or paste it again with no spaces.',
+          ),
+          l.t(
+            'لو المفتاح اتقفل، اعمل مفتاح جديد من لوحة المزوّد.',
+            'If the key was revoked, make a new one in the provider console.',
+          ),
+          l.t(
+            'أو اختار موديل تاني، أو جرّب مفتاح Gemini المجاني.',
+            'Or pick another model, or use a free Gemini key.',
+          ),
+        ];
+      case KeyRejectReason.noAccess:
+        return <String>[
+          l.t(
+            'راجع لوحة المزوّد: الموديل ده متاح لحسابك ولا محتاج تفعيل؟',
+            'Check the provider console: is this model available to your account, or does it need enabling?',
+          ),
+          l.t(
+            'اختار موديل تاني من «النماذج» (الموديلات المجانية بتشتغل من غير تفعيل).',
+            'Pick another model in Models (free models work with no enabling).',
+          ),
+          l.t(
+            'أو بدّل المزوّد لو الحساب ده مش بيسمح بالخدمة.',
+            'Or switch provider if this account is not allowed the service.',
+          ),
+        ];
+      case KeyRejectReason.noCredit:
+        return <String>[
+          l.t(
+            'زوّد رصيد في حساب المزوّد، وبعدين جرّب تاني.',
+            'Add credit in the provider account, then try again.',
+          ),
+          l.t(
+            'أو اختار موديل مجاني من «النماذج» لحد ما تشحن.',
+            'Or pick a free model in Models until you top up.',
+          ),
+          l.t(
+            'أو بدّل لمزوّد عنده حصة مجانية (Gemini).',
+            'Or switch to a provider with a free tier (Gemini).',
+          ),
+        ];
+      case KeyRejectReason.modelUnavailable:
+        return <String>[
+          l.t(
+            'افتح «النماذج» واختار اسم الموديل من المقترحات، أو اكتبه زي ما هو في لوحة المزوّد.',
+            'Open Models and pick the model id from the suggestions, or type it exactly as the provider lists it.',
+          ),
+          l.t(
+            'لو المزوّد شال الموديل، اختار موديل تاني.',
+            'If the provider retired it, pick another model.',
+          ),
+          l.t(
+            'اتأكد إن المزوّد اللي مختار هو صاحب المفتاح ده.',
+            'Make sure the chosen provider is the one that issued this key.',
+          ),
+        ];
+      case KeyRejectReason.quota:
+        return <String>[
+          l.t(
+            'استنى شوية وجرّب تاني، أو استنى لبكرة لو الحصة يومية.',
+            'Wait a bit and try again, or wait until tomorrow if the allowance is daily.',
+          ),
+          l.t(
+            'اختار موديل تاني من «النماذج» دلوقتي.',
+            'Pick another model in Models right now.',
+          ),
+          l.t(
+            'أو بدّل لمزوّد تاني بحد أعلى.',
+            'Or switch to another provider with a higher limit.',
+          ),
+        ];
+      case KeyRejectReason.wrongUrl:
+        return <String>[
+          l.t(
+            'افتح «النماذج» واكتب الرابط كامل، زي https://api.openai.com/v1/chat/completions',
+            'Open Models and type the full URL, like https://api.openai.com/v1/chat/completions',
+          ),
+          l.t(
+            'الرابط لازم يبدأ بـhttps:// ومينفعش يبقى فيه اسم مستخدم أو كلمة سر.',
+            'The URL must start with https:// and must not contain a username or password.',
+          ),
+          l.t(
+            'لو مش متأكد من الرابط، اختار المزوّد من القايمة وهو بيملاه لوحده.',
+            'If you are not sure of the URL, pick the provider from the list and it fills itself.',
+          ),
+        ];
+      case KeyRejectReason.blockedRegion:
+        return <String>[
+          l.t(
+            'استخدم مزوّد تاني متاح في بلدك (المزوّدين المجانيين بيشتغلوا هنا).',
+            'Use another provider that is available in your country (the free providers work here).',
+          ),
+          l.t(
+            'أو شغّل الطلبات من خلال اتصال بلد تاني لو عندك واحد.',
+            'Or route requests through another country if you have one.',
+          ),
+          l.t(
+            'أو جرّب مفتاح Gemini المجاني.',
+            'Or use a free Gemini key.',
+          ),
+        ];
+      case KeyRejectReason.verificationNeeded:
+        return <String>[
+          l.t(
+            'افتح لوحة المزوّد وكمّل التوثيق (تليفون، هوية، أو بطاقة).',
+            'Open the provider console and finish verification (phone, ID, or card).',
+          ),
+          l.t(
+            'بعد ما يتم التوثيق، جرّب نفس المفتاح تاني.',
+            'Once verified, try the same key again.',
+          ),
+          l.t(
+            'أو استخدم موديل مجاني من غير توثيق لحد ما تخلص.',
+            'Or use a free model with no verification until you are done.',
+          ),
+        ];
+    }
+  }
+
+  /// هل مفتاح Gemini المجاني ممكن يحل المشكلة دي؟
+  bool get freeKeyHelps =>
+      reason == KeyRejectReason.noCredit ||
+      reason == KeyRejectReason.noAccess ||
+      reason == KeyRejectReason.blockedRegion ||
+      reason == KeyRejectReason.invalidKey;
+
+  IconData get icon {
+    switch (reason) {
+      case KeyRejectReason.quota:
+        return Icons.hourglass_bottom;
+      case KeyRejectReason.noCredit:
+        return Icons.account_balance_wallet_outlined;
+      case KeyRejectReason.modelUnavailable:
+        return Icons.search_off;
+      case KeyRejectReason.wrongUrl:
+        return Icons.link_off;
+      case KeyRejectReason.blockedRegion:
+        return Icons.public_off;
+      case KeyRejectReason.verificationNeeded:
+        return Icons.verified_user_outlined;
+      case KeyRejectReason.noAccess:
+        return Icons.lock_outline;
+      case KeyRejectReason.invalidKey:
+        return Icons.key_off;
+    }
+  }
+}
+
+/// صفحة مفتاح Gemini المجاني، بتتنسخ للمستخدم بدل ما يفتحها بنفسه.
+const String kFreeKeyUrl = 'https://aistudio.google.com/apikey';
+
+/// بيصنّف رد المزوّد: السبب، وهل هو رفض مفتاح/موديل ولا حاجة تانية.
+/// بيرجّع null لو المشكلة مش في المفتاح ولا في اسم الموديل (شبكة، سيرفر،
+/// محتوى مرفوض...)، وساعتها الشات بيعرض الخطأ العادي.
+KeyRejection? keyRejectionFor({
+  int? status,
+  String body = '',
+  String? urlProblem,
+}) {
+  if (urlProblem != null && urlProblem.trim().isNotEmpty) {
+    return const KeyRejection(KeyRejectReason.wrongUrl);
+  }
+  final ProviderError? failure = parseProviderError(body);
+  final String rawMessage = failure?.message ?? '';
+  final String text =
+      '${body.toLowerCase()} ${rawMessage.toLowerCase()} '
+      '${failure?.code ?? ''} ${failure?.type ?? ''}'.toLowerCase();
+  bool has(List<String> words) => words.any((String w) => text.contains(w));
+
+  final String providerMessage = clipText(
+    redactSecrets(rawMessage.replaceAll(RegExp(r'\s+'), ' ').trim()),
+    400,
+  );
+
+  KeyRejection make(KeyRejectReason reason) => KeyRejection(
+        reason,
+        status: status,
+        providerMessage: providerMessage,
+      );
+
+  const List<String> regionWords = <String>[
+    'location is not supported',
+    'country, region, or territory',
+    'country not supported',
+    'unsupported country',
+    'not available in your country',
+    'not available in your region',
+    'region is not supported',
+    'user_location',
+  ];
+  const List<String> verifyWords = <String>[
+    'verif',
+    'identity',
+    'phone number',
+    'billing account',
+    'activate your account',
+    'account is not active',
+  ];
+  const List<String> creditWords = <String>[
+    'insufficient_quota',
+    'insufficient quota',
+    'insufficient credit',
+    'credit balance',
+    'exceeded your current quota',
+    'billing',
+    'payment required',
+    'payment_required',
+    'no credit',
+    'out of credit',
+    'add credit',
+  ];
+  const List<String> modelWords = <String>[
+    'model_not_found',
+    'model not found',
+    'does not exist',
+    'no such model',
+    'unknown model',
+    'invalid model',
+    'unsupported model',
+    'model is not supported',
+    'not a valid model',
+  ];
+  const List<String> keyWords = <String>[
+    'invalid api key',
+    'incorrect api key',
+    'invalid_api_key',
+    'api key not valid',
+    'api_key_invalid',
+    'invalid key',
+    'wrong api key',
+    'missing api key',
+    'authentication',
+    'unauthorized',
+  ];
+
+  if (status == 401 || (status != 429 && has(keyWords))) {
+    return make(KeyRejectReason.invalidKey);
+  }
+  if (status == 402) return make(KeyRejectReason.noCredit);
+  if (has(regionWords)) return make(KeyRejectReason.blockedRegion);
+  if (status == 403) {
+    if (has(verifyWords)) return make(KeyRejectReason.verificationNeeded);
+    return make(KeyRejectReason.noAccess);
+  }
+  if (status == 404 || has(modelWords)) {
+    return make(KeyRejectReason.modelUnavailable);
+  }
+  if (has(verifyWords) && (status == 400 || status == 403)) {
+    return make(KeyRejectReason.verificationNeeded);
+  }
+  if (status == 429 || status == 402 || has(creditWords)) {
+    if (has(creditWords)) return make(KeyRejectReason.noCredit);
+    return make(KeyRejectReason.quota);
+  }
+  if (status == 400) {
+    if (has(<String>['quota', 'rate limit', 'too many requests'])) {
+      return make(KeyRejectReason.quota);
+    }
+  }
+  return null;
+}
+
+/// البلوك اللي بيقف في الشات وفي شاشة إضافة النموذج. واحد في المكانين:
+/// جملة قصيرة، «معرفة التفاصيل»، وجوّاها السبب والشرح والخطوات ورسالة
+/// المزوّد، وزرار يودّي على النماذج.
+class KeyRejectCard extends StatefulWidget {
+  const KeyRejectCard({
+    super.key,
+    required this.rejection,
+    required this.onOpenModels,
+    this.modelsLabel,
+  });
+
+  final KeyRejection rejection;
+  final VoidCallback onOpenModels;
+  final String? modelsLabel;
+
+  @override
+  State<KeyRejectCard> createState() => _KeyRejectCardState();
+}
+
+class _KeyRejectCardState extends State<KeyRejectCard> {
+  bool _open = false;
+
+  Future<void> _copyKeyLink() async {
+    await Clipboard.setData(const ClipboardData(text: kFreeKeyUrl));
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(
+          l.t(
+            'رابط مفتاح Gemini المجاني اتنسخ: $kFreeKeyUrl',
+            'Free Gemini key link copied: $kFreeKeyUrl',
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final KeyRejection rejection = widget.rejection;
+    return Container(
+      key: const Key('keyRejectBlock'),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      decoration: BoxDecoration(
+        color: scheme.error.withValues(alpha: 0.10),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: scheme.error.withValues(alpha: 0.55)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Icon(rejection.icon, size: 18, color: scheme.error),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  rejection.short,
+                  key: const Key('keyRejectShort'),
+                  style: TextStyle(
+                    color: scheme.error,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    height: 1.5,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              key: const Key('keyRejectDetails'),
+              onPressed: () => setState(() => _open = !_open),
+              icon: Icon(
+                _open ? Icons.expand_less : Icons.expand_more,
+                size: 18,
+              ),
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+              ),
+              label: Text(
+                _open
+                    ? l.t('اقفل التفاصيل', 'Hide details')
+                    : l.t('معرفة التفاصيل', 'See details'),
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ),
+          if (_open)
+            Padding(
+              key: const Key('keyRejectDetailsBody'),
+              padding: const EdgeInsets.only(top: 2),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: <Widget>[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: Text(
+                          l.t(
+                            'السبب: ${rejection.reasonLabel}',
+                            'Reason: ${rejection.reasonLabel}',
+                          ),
+                          key: const Key('keyRejectReason'),
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    rejection.meaning,
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 12,
+                      height: 1.6,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    l.t('تعمل إيه:', 'What to do:'),
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  for (int i = 0; i < rejection.steps.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 3),
+                      child: Text(
+                        '${i + 1}. ${rejection.steps[i]}',
+                        style: const TextStyle(
+                          color: Colors.white60,
+                          fontSize: 12,
+                          height: 1.5,
+                        ),
+                      ),
+                    ),
+                  if (rejection.providerMessage.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 8),
+                    Text(
+                      l.t('رسالة المزوّد:', 'Provider message:'),
+                      style: const TextStyle(
+                        color: Colors.white54,
+                        fontSize: 11,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.45),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: Colors.white12),
+                      ),
+                      child: SelectableText(
+                        rejection.providerMessage,
+                        key: const Key('keyRejectProviderMessage'),
+                        textDirection: TextDirection.ltr,
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: 11,
+                          height: 1.4,
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: <Widget>[
+                      FilledButton.icon(
+                        key: const Key('keyRejectModels'),
+                        onPressed: widget.onOpenModels,
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        icon: const Icon(Icons.tune, size: 16),
+                        label: Text(
+                          widget.modelsLabel ??
+                              l.t('افتح النماذج وصلّح', 'Open Models and fix it'),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      if (rejection.freeKeyHelps)
+                        TextButton.icon(
+                          key: const Key('keyRejectFreeKey'),
+                          onPressed: _copyKeyLink,
+                          icon: const Icon(Icons.key, size: 16),
+                          label: Text(
+                            l.t(
+                              'انسخ رابط مفتاح Gemini المجاني',
+                              'Copy the free Gemini key link',
+                            ),
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
     );
