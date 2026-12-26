@@ -6,12 +6,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
-import 'package:flutter/scheduler.dart';
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:file_picker/file_picker.dart' as picker_file;
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart' as picker;
@@ -363,6 +364,9 @@ class Msg {
     this.image,
     this.imageMime = 'image/jpeg',
     this.hadImage = false,
+    this.attachmentName = '',
+    this.attachmentKind = '',
+    this.attachmentSize = 0,
   });
 
   final String role;
@@ -376,6 +380,13 @@ class Msg {
   /// الرسالة كان فيها صورة قبل ما التطبيق يتقفل (الصورة نفسها مش محفوظة).
   final bool hadImage;
 
+  /// اسم المرفق ونوعه (image / video / file) وحجمه بالبايت.
+  final String attachmentName;
+  final String attachmentKind;
+  final int attachmentSize;
+
+  bool get hasAttachment => attachmentKind.isNotEmpty;
+
   bool get hasImage => image != null || hadImage;
 
   bool get fromUser => role == 'user';
@@ -385,6 +396,9 @@ class Msg {
         'text': text,
         'at': at?.toIso8601String(),
         if (hasImage) 'img': true,
+        if (attachmentName.isNotEmpty) 'attName': attachmentName,
+        if (attachmentKind.isNotEmpty) 'attKind': attachmentKind,
+        if (attachmentSize > 0) 'attSize': attachmentSize,
       };
 
   static Msg fromJson(Map<String, dynamic> json) => Msg(
@@ -392,6 +406,9 @@ class Msg {
         jsonText(json['text']),
         at: json['at'] is String ? DateTime.tryParse(json['at'] as String) : null,
         hadImage: jsonFlag(json['img']),
+        attachmentName: jsonText(json['attName']),
+        attachmentKind: jsonText(json['attKind']),
+        attachmentSize: jsonInt(json['attSize']),
       );
 }
 
@@ -699,8 +716,8 @@ String imageModelDefault(String provider) =>
 
 /// رسالة واحدة مفهومة بدل ما الطلب يفشل عند الإرسال.
 String kNoImageGenMessage(String providerLabel) => l.t(
-      'النموذج الشغال ($providerLabel) مايولّدش صور. توليد الصور شغال بمفاتيح OpenAI وGoogle Gemini بس.',
-      'The current model ($providerLabel) cannot generate images. Image generation works with OpenAI and Google Gemini keys only.',
+      'النموذج الشغال ($providerLabel) نص بس ومايولّدش صور. توليد الصور شغال بمفتاح OpenAI أو Google Gemini، أو من غير مفتاح على «المجاني».',
+      'The current model ($providerLabel) is text only and cannot generate images. Image generation works with an OpenAI or Google Gemini key, or with no key on Free.',
     );
 
 /// نموذج ضافه المستخدم بمفتاحه.
@@ -814,9 +831,10 @@ class Settings {
     this.muted = false,
     this.personaId = 'normal',
     this.instruction = '',
-    this.rate = 0.45,
-    this.pitch = 1.0,
+    this.rate = 0.46,
+    this.pitch = 0.9,
     this.voiceName = '',
+    this.toneId = kDefaultToneId,
     this.prompts = const <String>[],
     this.handsFree = false,
     this.language = 'ar',
@@ -834,8 +852,13 @@ class Settings {
   final double rate;
   final double pitch;
 
-  /// اسم الصوت المختار من أصوات الجهاز. فاضي = الافتراضي.
+  /// اسم الصوت المختار من أصوات الجهاز. فاضي = أحسن صوت عربي على الجهاز.
   final String voiceName;
+
+  /// النبرة المختارة من [kTones]. السرعة والحدّة بيتحسبوا منها.
+  final String toneId;
+
+  Tone get tone => toneById(toneId);
 
   /// مكتبة الطلبات السريعة.
   final List<String> prompts;
@@ -882,6 +905,7 @@ class Settings {
     double? rate,
     double? pitch,
     String? voiceName,
+    String? toneId,
     List<String>? prompts,
     bool? handsFree,
     String? language,
@@ -895,6 +919,7 @@ class Settings {
         rate: rate ?? this.rate,
         pitch: pitch ?? this.pitch,
         voiceName: voiceName ?? this.voiceName,
+        toneId: toneId ?? this.toneId,
         prompts: prompts ?? this.prompts,
         handsFree: handsFree ?? this.handsFree,
         language: language ?? this.language,
@@ -909,6 +934,7 @@ class Settings {
         'rate': rate,
         'pitch': pitch,
         'voiceName': voiceName,
+        'toneId': toneId,
         'prompts': prompts,
         'handsFree': handsFree,
         'language': language,
@@ -951,9 +977,12 @@ class Settings {
           ? personaId
           : 'normal',
       instruction: jsonText(json['instruction']),
-      rate: jsonNumber(json['rate'], 0.45).clamp(0.1, 1.0),
-      pitch: jsonNumber(json['pitch'], 1.0).clamp(0.5, 2.0),
+      rate: jsonNumber(json['rate'], 0.46).clamp(0.1, 1.0),
+      pitch: jsonNumber(json['pitch'], 0.9).clamp(0.5, 2.0),
       voiceName: jsonText(json['voiceName']),
+      toneId: kTones.any((Tone t) => t.id == jsonText(json['toneId']))
+          ? jsonText(json['toneId'])
+          : kDefaultToneId,
       prompts: prompts,
       handsFree: jsonFlag(json['handsFree']),
       language: language == 'en' ? 'en' : 'ar',
@@ -1691,9 +1720,19 @@ class AppState extends ChangeNotifier {
   Future<void> resetInstruction() =>
       _saveSettings(_settings.copyWith(instruction: ''));
 
-  Future<void> setVoice({double? rate, double? pitch, String? voiceName}) =>
+  Future<void> setVoice({
+    double? rate,
+    double? pitch,
+    String? voiceName,
+    String? toneId,
+  }) =>
       _saveSettings(
-        _settings.copyWith(rate: rate, pitch: pitch, voiceName: voiceName),
+        _settings.copyWith(
+          rate: rate,
+          pitch: pitch,
+          voiceName: voiceName,
+          toneId: toneId,
+        ),
       );
 
   Future<void> addPrompt(String text) async {
@@ -2130,17 +2169,18 @@ class Provider {
 
 /// السلسلة المجانية: من غير مفتاح، وبنفس الترتيب.
 const List<Provider> kFreeChain = <Provider>[
-  Provider(
-    name: 'Pollinations',
-    url: 'https://text.pollinations.ai/openai',
-    model: 'openai',
-    keyless: true,
-    vendor: 'free',
-  ),
+  // APIAIFree الأول: ده الافتراضي في التطبيق.
   Provider(
     name: 'APIAIFree',
     url: 'https://api.apiaifree.com/v1/chat/completions',
     model: 'free-ai',
+    keyless: true,
+    vendor: 'free',
+  ),
+  Provider(
+    name: 'Pollinations',
+    url: 'https://text.pollinations.ai/openai',
+    model: 'openai',
     keyless: true,
     vendor: 'free',
   ),
@@ -2458,31 +2498,53 @@ class ChatApi {
     for (final Provider provider in providers) {
       cancel?.throwIfCancelled();
       final bool keyed = !provider.keyless;
-      try {
-        final String text = await _send(
-          provider,
-          messages,
-          system,
-          images: attach,
-          cancel: cancel,
-        );
-        return Reply(
-          text: text,
-          provider: provider.name,
-          note: failures.isEmpty
-              ? null
-              : 'رديت من ${provider.name} لأن ${failures.first}',
-        );
-      } on StoppedException {
-        rethrow;
-      } on AppError catch (error) {
-        if (keyed && error.blocksFallback) rethrow;
-        rejection ??= error.rejection;
-        failures.add('${provider.name}: ${error.message}');
-      } catch (_) {
-        failures.add(
-          '${provider.name}: ${l.t('مشكلة مش متوقعة في الاتصال بالمزوّد.', 'An unexpected problem talking to the provider.')}',
-        );
+      // محاولتين زيادة بنفس المزوّد قبل ما نسيب المكان: الشبكة بتقطع لحظة،
+      // وسيرفر المزوّد بيرجع 502/503 لثانية. الاستنى قصير وبيتضاعف، ومش
+      // بنعيد المحاولة خالص لو المشكلة في المفتاح أو الموديل.
+      for (int attempt = 0;; attempt++) {
+        try {
+          final String text = await _send(
+            provider,
+            messages,
+            system,
+            images: attach,
+            cancel: cancel,
+          );
+          return Reply(
+            text: text,
+            provider: provider.name,
+            note: failures.isEmpty
+                ? null
+                : 'رديت من ${provider.name} لأن ${failures.first}',
+          );
+        } on StoppedException {
+          rethrow;
+        } on AppError catch (error) {
+          final int? code = error.status;
+          final bool transient =
+              !error.blocksFallback && (code == null || code >= 500);
+          if (transient && attempt < 2) {
+            await Future<void>.delayed(
+              Duration(milliseconds: attempt == 0 ? 700 : 1800),
+            );
+            cancel?.throwIfCancelled();
+            continue;
+          }
+          if (keyed && error.blocksFallback) rethrow;
+          rejection ??= error.rejection;
+          failures.add('${provider.name}: ${error.message}');
+          break;
+        } catch (_) {
+          if (attempt < 1) {
+            await Future<void>.delayed(const Duration(milliseconds: 900));
+            cancel?.throwIfCancelled();
+            continue;
+          }
+          failures.add(
+            '${provider.name}: ${l.t('مشكلة مش متوقعة في الاتصال بالمزوّد.', 'An unexpected problem talking to the provider.')}',
+          );
+          break;
+        }
       }
     }
     throw AppError(
@@ -2749,6 +2811,62 @@ class ChatApi {
     }
     if (provider.isAnthropic) return anthropicText(payload);
     return provider.isGemini ? geminiText(payload) : openAiText(payload);
+  }
+
+  /// توليد صور من غير مفتاح: Pollinations، نفس مزوّد النص المجاني.
+  static const String kFreeImageUrl = 'https://image.pollinations.ai/prompt/';
+
+  /// بيولّد صورة من غير مفتاح. بيرجّع البايتس، وأي مشكلة بترجع بسببها.
+  Future<Uint8List> generateFreeImage({
+    required String prompt,
+    String size = '1024x1024',
+  }) async {
+    final String clean = prompt.trim();
+    if (clean.isEmpty) {
+      throw AppError(l.t('اكتب وصف للصورة.', 'Describe the image first.'));
+    }
+    final int side = int.tryParse(size.split('x').first) ?? 1024;
+    final Uri uri = Uri.parse(
+      '$kFreeImageUrl${Uri.encodeComponent(clean)}'
+      '?width=$side&height=$side&nologo=true&model=flux',
+    );
+    http.Response response;
+    try {
+      response = await _client
+          .get(uri, headers: <String, String>{'Accept': 'image/*'})
+          .timeout(const Duration(seconds: 120));
+    } on TimeoutException {
+      throw AppError(
+        l.t(
+          'المزوّد المجاني ماردش في الوقت المسموح. جرّب تاني، أو اختار وصف أقصر.',
+          'The free provider did not answer in time. Try again, or use a shorter description.',
+        ),
+      );
+    } on SocketException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
+    } on http.ClientException catch (error) {
+      throw AppError(ChatApi.connectionError(error));
+    }
+    final String type = response.headers['content-type'] ?? '';
+    if (response.statusCode != 200) {
+      throw AppError(
+        errorFor(
+          response.statusCode,
+          utf8.decode(response.bodyBytes, allowMalformed: true),
+        ),
+        status: response.statusCode,
+      );
+    }
+    if (!type.startsWith('image/') || response.bodyBytes.isEmpty) {
+      throw AppError(
+        l.t(
+          'المزوّد المجاني رجّع رد مش صورة. جرّب تاني، ولو فضل كده غيّر الوصف أو اختار مفتاح OpenAI.',
+          'The free provider returned something that is not an image. Try again, and if it keeps happening change the description or use an OpenAI key.',
+        ),
+        status: 200,
+      );
+    }
+    return response.bodyBytes;
   }
 
   static const String imageGenUrl = 'https://api.openai.com/v1/images/generations';
@@ -4044,6 +4162,146 @@ class PickedPhoto {
   final String mime;
 }
 
+/// مرفق جاهز للإرسال: صورة أو فيديو أو ملف.
+class PickedAttachment {
+  const PickedAttachment({
+    required this.bytes,
+    required this.mime,
+    required this.name,
+    required this.kind,
+  });
+
+  final Uint8List bytes;
+  final String mime;
+  final String name;
+
+  /// image أو video أو file.
+  final String kind;
+
+  int get size => bytes.length;
+}
+
+/// الحدود اللي المزوّدين بيقبلوها فعلاً، ورسالة واضحة لو اتعدت.
+const int kMaxImageBytes = 3500000;
+const int kMaxVideoBytes = 15000000;
+const int kMaxFileBytes = 8000000;
+
+String humanSize(int bytes) {
+  if (bytes >= 1024 * 1024) {
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} ميجا';
+  }
+  return '${(bytes / 1024).toStringAsFixed(0)} كيلو';
+}
+
+/// بيرفض المرفق الكبير برسالة فيها الحجم المسموح، بدل ما المزوّد يرفضه بعدين.
+void checkAttachmentSize(int bytes, String kind) {
+  final int limit = kind == 'video'
+      ? kMaxVideoBytes
+      : (kind == 'image' ? kMaxImageBytes : kMaxFileBytes);
+  if (bytes <= limit) return;
+  throw AppError(
+    l.t(
+      'حجم الملف ${humanSize(bytes)} أكبر من المسموح (${humanSize(limit)}). '
+          'صغّره أو اختار ملف أصغر.',
+      'This file is ${humanSize(bytes)}, over the ${humanSize(limit)} limit. '
+          'Compress it or pick a smaller one.',
+    ),
+    blocking: true,
+  );
+}
+
+/// منتقي المرفقات: صورة أو فيديو من الجهاز، أو أي ملف.
+class AttachmentPicker {
+  const AttachmentPicker();
+
+  Future<PickedAttachment?> pick(String kind) async {
+    try {
+      if (kind == 'image') {
+        final picker.XFile? file = await picker.ImagePicker().pickImage(
+          source: picker.ImageSource.gallery,
+          maxWidth: 1280,
+          maxHeight: 1280,
+          imageQuality: 85,
+        );
+        if (file == null) return null;
+        final Uint8List bytes = await file.readAsBytes();
+        final String mime = file.mimeType ?? 'image/jpeg';
+        if (!kPhotoMimes.contains(mime)) {
+          throw AppError(
+            l.t(
+              'نوع الصورة ده مش مدعوم ($mime). الصور المدعومة: JPG وPNG وWEBP.',
+              'This image type is not supported ($mime). Supported: JPG, PNG, WEBP.',
+            ),
+            blocking: true,
+          );
+        }
+        checkAttachmentSize(bytes.length, 'image');
+        return PickedAttachment(
+          bytes: bytes,
+          mime: mime,
+          name: file.name,
+          kind: 'image',
+        );
+      }
+      if (kind == 'video') {
+        final picker.XFile? file = await picker.ImagePicker().pickVideo(
+          source: picker.ImageSource.gallery,
+          maxDuration: const Duration(minutes: 2),
+        );
+        if (file == null) return null;
+        final Uint8List bytes = await file.readAsBytes();
+        checkAttachmentSize(bytes.length, 'video');
+        return PickedAttachment(
+          bytes: bytes,
+          mime: file.mimeType ?? 'video/mp4',
+          name: file.name,
+          kind: 'video',
+        );
+      }
+      final picker_file.PlatformFile? file =
+          await picker_file.FilePicker.pickFile();
+      if (file == null) return null;
+      final Uint8List bytes;
+      try {
+        bytes = await file.xFile.readAsBytes();
+      } catch (_) {
+        throw AppError(
+          l.t('مقدرتش أقرا الملف ده.', 'Could not read this file.'),
+          blocking: true,
+        );
+      }
+      checkAttachmentSize(bytes.length, 'file');
+      return PickedAttachment(
+        bytes: bytes,
+        mime: 'application/octet-stream',
+        name: file.name,
+        kind: 'file',
+      );
+    } on AppError {
+      rethrow;
+    } catch (_) {
+      throw AppError(
+        l.t('مقدرتش أفتح منتقي الملفات. جرّب تاني.', 'Could not open the file picker. Try again.'),
+      );
+    }
+  }
+}
+
+/// رسالة واضحة لما المرفق مش مدعوم على الموديل الشغال.
+String kVideoNeedsGemini() => l.t(
+      'الفيديو بيتبعت لموديلات Google Gemini بس. الموديل الشغال مش بيقرا فيديو. '
+          'اختار موديل Gemini من «النماذج»، أو ابعت صورة بدل الفيديو.',
+      'Video goes to Google Gemini models only. The current model cannot read video. '
+          'Pick a Gemini model in Models, or send an image instead.',
+    );
+
+String kFileNotSupported() => l.t(
+      'المزوّدين دول بيقبلوا صور وفيديو، مش ملفات زي PDF أو Word. '
+          'ابعت صورة أو فيديو، أو الصق نص الملف في الشات.',
+      'These providers accept images and video, not documents like PDF or Word. '
+          'Send an image or a video, or paste the text of the file into the chat.',
+    );
+
 /// أقصى حجم للصورة بعد التصغير. تحت حد Anthropic (5MB base64).
 const int kMaxPhotoBytes = 3500000;
 
@@ -4146,6 +4404,52 @@ class DeviceImageSaver implements ImageSaver {
       );
     }
   }
+}
+
+/// بيحفظ الصورة فعلياً في تخزين الموبايل وبيرجّع المسار اللي اتحفظت فيه.
+/// الأولوية لمجلد التطبيق نفسه (بيبان في مدير الملفات تحت Android/data)،
+/// وبعده التخزين الداخلي بتاع التطبيق. لو الاتنين فشلوا، بيرمي خطأ مفهوم.
+Future<String> saveImageToPhone(Uint8List bytes, String name) async {
+  final List<String> roots = <String>[];
+
+  // بنلاقي مجلد التطبيق بنفسه من غير ما نعرف اسم الحزمة بالظبط.
+  for (final String base in const <String>[
+    '/storage/emulated/0/Android/data',
+    '/sdcard/Android/data',
+  ]) {
+    try {
+      final Directory root = Directory(base);
+      if (!await root.exists()) continue;
+      await for (final FileSystemEntity entity in root.list(followLinks: false)) {
+        final String package = entity.path.split('/').last;
+        if (package.contains('jr') || package.contains('jostarika')) {
+          roots.add('${entity.path}/files/Pictures');
+        }
+      }
+    } catch (_) {
+      // مش مسموح نقرا المجلد ده؛ بنكمل بالمسارات المعروفة.
+    }
+  }
+  roots.add('/storage/emulated/0/Android/data/com.comjr.jr/files/Pictures');
+  roots.add('/data/data/com.comjr.jr/files/Pictures');
+
+  for (final String root in roots) {
+    try {
+      final Directory dir = Directory(root);
+      await dir.create(recursive: true);
+      final File file = File('${dir.path}/$name');
+      await file.writeAsBytes(bytes, flush: true);
+      return file.path;
+    } catch (_) {
+      // المسار ده مش متاح على الجهاز ده؛ بنجرب اللي بعده.
+    }
+  }
+  throw AppError(
+    l.t(
+      'مقدرتش أكتب الصورة في تخزين الموبايل. اتأكد إن فيه مساحة فاضية وجرّب تاني.',
+      'Could not write the image to the phone storage. Check free space and try again.',
+    ),
+  );
 }
 
 /// جزء من الرد: نص عادي أو ملف كود.
@@ -4269,8 +4573,8 @@ abstract class Voice {
   );
   Future<void> stopListening();
 
-  /// أصوات عربي متاحة على الجهاز.
-  Future<List<String>> voices();
+  /// أصوات الجهاز اللي بتتكلم عربي.
+  Future<List<VoiceInfo>> voices();
 
   /// السرعة والحدّة والصوت المختار.
   Future<void> configure({
@@ -4286,23 +4590,246 @@ abstract class Voice {
   }
 }
 
+/// صوت واحد موجود على الجهاز: اسمه واللغة اللي بيتكلمها.
+class VoiceInfo {
+  const VoiceInfo(this.name, this.locale);
+
+  final String name;
+  final String locale;
+
+  bool get isArabic => locale.toLowerCase().startsWith('ar');
+
+  /// صوت مصري؟ ده اللي بنفضّله لأنه بينطق زي كلامنا.
+  bool get isEgyptian {
+    final String l = locale.toLowerCase().replaceAll('_', '-');
+    return l == 'ar-eg' || l.startsWith('ar-eg-');
+  }
+
+  /// صوت سعودي/خليجي؟ تاني اختيار لو مفيش مصري.
+  bool get isGulf {
+    final String l = locale.toLowerCase().replaceAll('_', '-');
+    return l.startsWith('ar-sa') ||
+        l.startsWith('ar-ae') ||
+        l.startsWith('ar-kw') ||
+        l.startsWith('ar-qa') ||
+        l.startsWith('ar-bh') ||
+        l.startsWith('ar-om');
+  }
+
+  @override
+  String toString() => name;
+}
+
+/// نبرة صوت: اسم عربي واضح + سرعة + حدّة + الصوت اللي تفضّله.
+/// النبرة المختارة بتتطبق على كل الكلام في التطبيق.
+class Tone {
+  const Tone({
+    required this.id,
+    required this.ar,
+    required this.en,
+    required this.male,
+    required this.rate,
+    required this.pitch,
+  });
+
+  final String id;
+  final String ar;
+  final String en;
+  final bool male;
+
+  /// سرعة الكلام: 1.0 هي الطبيعية في flutter_tts، وأقل منها أبطأ.
+  final double rate;
+  final double pitch;
+
+  String get label => l.t(ar, en);
+  String get genderLabel =>
+      male ? l.t('رجالي', 'Male') : l.t('نسائي', 'Female');
+}
+
+/// عشر نبرات: خمسة رجالي وخمسة نسائي.
+const List<Tone> kTones = <Tone>[
+  Tone(id: 'calm_m', ar: 'راجل هادي', en: 'Calm man', male: true, rate: 0.46, pitch: 0.90),
+  Tone(id: 'warm_m', ar: 'راجل دافي', en: 'Warm man', male: true, rate: 0.50, pitch: 1.00),
+  Tone(id: 'deep_m', ar: 'راجل جاد', en: 'Serious man', male: true, rate: 0.42, pitch: 0.78),
+  Tone(id: 'young_m', ar: 'شاب خفيف', en: 'Light young man', male: true, rate: 0.56, pitch: 1.08),
+  Tone(id: 'news_m', ar: 'مذيع أخبار', en: 'News reader', male: true, rate: 0.52, pitch: 0.95),
+  Tone(id: 'calm_f', ar: 'ست هادية', en: 'Calm woman', male: false, rate: 0.46, pitch: 1.10),
+  Tone(id: 'warm_f', ar: 'ست دافية', en: 'Warm woman', male: false, rate: 0.50, pitch: 1.20),
+  Tone(id: 'young_f', ar: 'بنت خفيفة', en: 'Light young woman', male: false, rate: 0.56, pitch: 1.28),
+  Tone(id: 'news_f', ar: 'مذيعة أخبار', en: 'News reader (f)', male: false, rate: 0.52, pitch: 1.14),
+  Tone(id: 'firm_f', ar: 'ست حازمة', en: 'Firm woman', male: false, rate: 0.42, pitch: 1.04),
+];
+
+const String kDefaultToneId = 'calm_m';
+
+Tone toneById(String id) {
+  for (final Tone tone in kTones) {
+    if (tone.id == id) return tone;
+  }
+  return kTones.first;
+}
+
+/// النص اللي بيتنطق فعلاً. الصوت بيقرا اللي بيوصله حرف بحرف، فأي مارك داون
+/// أو كود أو إيموجي أو تطويل (ـ) بيطلع كلام غريب زي «السالامو عالاييكوووم».
+/// الدالة دي بتشيل كل ده وبتسيب الكلام والترقيم بس، عشان يوقف في مكانه الصح.
+String speakableText(String input) {
+  String t = input;
+
+  // كود: البلوكات اللي بين ``` والكود اللي بين ` بيتشالوا خلاص.
+  t = t.replaceAll(RegExp(r'```[\s\S]*?```'), ' ');
+  t = t.replaceAll(RegExp(r'`[^`\n]*`'), ' ');
+
+  // صور وروابط مارك داون: الصورة بتتشال، والرابط بيسيب نصه.
+  t = t.replaceAll(RegExp(r'!\[[^\]]*\]\([^)]*\)'), ' ');
+  t = t.replaceAllMapped(
+    RegExp(r'\[([^\]]*)\]\([^)]*\)'),
+    (Match m) => ' ${m.group(1) ?? ''} ',
+  );
+
+  // روابط خام وإيميلات: مبتتنطقش.
+  t = t.replaceAll(RegExp(r'https?://\S+'), ' ');
+  t = t.replaceAll(RegExp(r'www\.\S+'), ' ');
+  t = t.replaceAll(RegExp(r'\S+@\S+\.\S+'), ' ');
+
+  // عناوين وقوايم واقتباس وجداول.
+  t = t.replaceAll(RegExp(r'^[ \t]*#{1,6}[ \t]*', multiLine: true), '');
+  t = t.replaceAll(RegExp(r'^[ \t]*[>*•][ \t]*', multiLine: true), '');
+  t = t.replaceAll(RegExp(r'^[ \t]*[-+][ \t]+', multiLine: true), '');
+  t = t.replaceAll(RegExp(r'^[ \t]*\d{1,3}[.)][ \t]+', multiLine: true), '');
+  t = t.replaceAll(RegExp(r'^[ \t]*[-=_*]{3,}[ \t]*$', multiLine: true), ' ');
+  t = t.replaceAll(RegExp(r'\|'), ' ');
+
+  // علامات التنسيق نفسها.
+  t = t.replaceAll(RegExp(r'[*_~^#>=\\]+'), ' ');
+
+  // حروف مخفية بتلخبط المحرّك.
+  t = t.replaceAll(
+    RegExp(r'[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]'),
+    '',
+  );
+
+  // التطويل (ـ) هو أهم سبب في مد الحروف، وبيتشال خالص.
+  t = t.replaceAll('\u0640', '');
+
+  // إيموجي ورموز مش بتتنطق. لو سيبناها، بعض الأصوات بتقراها كلام.
+  t = t.replaceAll(
+    RegExp(r'[\u2190-\u2BFF\u2600-\u27BF\u2E00-\u2E7F\uFE0F\u20E3]'),
+    ' ',
+  );
+  t = t.replaceAll(
+    RegExp(r'[\u{1F000}-\u{1FAFF}\u{1F1E6}-\u{1F1FF}]', unicode: true),
+    ' ',
+  );
+
+  // مسافات وترقيم: سطر جديد = وقفة قصيرة، وسطرين = وقفة أطول.
+  t = t.replaceAll(RegExp(r'[ \t]+'), ' ');
+  t = t.replaceAll(RegExp(r' *\n *'), '\n');
+  t = t.replaceAll(RegExp(r'\n{2,}'), '. ');
+  t = t.replaceAll(RegExp(r'\n'), '. ');
+  t = t.replaceAll(RegExp(r'\s+([،,.!؟?;:])'), r'$1');
+  t = t.replaceAll(RegExp(r'([،,.!؟?;:])(?=[^\s،,.!؟?;:])'), r'$1 ');
+  t = t.replaceAll(RegExp(r'([.!؟?])\1{2,}'), r'$1');
+  t = t.replaceAll(RegExp(r'([،,])\1+'), r'$1');
+  t = t.replaceAll(RegExp(r'\s{2,}'), ' ');
+  t = t.trim();
+
+  // جملة من غير أي حرف أو رقم ملهاش لازمة.
+  if (!RegExp(r'[A-Za-z\u0600-\u06FF0-9]').hasMatch(t)) return '';
+  return t;
+}
+
 class DeviceVoice implements Voice {
   final SpeechToText _stt = SpeechToText();
   final FlutterTts _tts = FlutterTts();
   bool _ready = false;
-  double _rate = 0.45;
-  double _pitch = 1.0;
+  double _rate = 0.46;
+  double _pitch = 0.9;
   String _voice = '';
+  String _autoVoice = '';
+
+  /// آخر مرة اتأكدنا من الأصوات العربية: في صوت ولا لأ.
+  bool _checkedVoices = false;
+  bool _arabicAvailable = true;
+
+  /// مشكلة النطق اللي المستخدم لازم يعرفها (مفيش صوت عربي مثلاً).
+  String? _problem;
+
+  String? get problem => _problem;
+
+  /// في صوت عربي على الجهاز؟ بيتقرا بعد أول نطق.
+  bool get hasArabicVoice => _arabicAvailable;
+
+  /// بيقرا أصوات الجهاز مرة واحدة وبيختار أحسن صوت عربي.
+  Future<List<VoiceInfo>> _allVoices() async {
+    try {
+      final dynamic raw = await _tts.getVoices;
+      if (raw is! List) return <VoiceInfo>[];
+      final List<VoiceInfo> list = <VoiceInfo>[];
+      for (final dynamic item in raw) {
+        if (item is! Map) continue;
+        final String name = (item['name'] ?? '').toString();
+        final String locale = (item['locale'] ?? '').toString();
+        if (name.isEmpty) continue;
+        if (!locale.toLowerCase().startsWith('ar') &&
+            !name.toLowerCase().contains('ar-')) {
+          continue;
+        }
+        list.add(VoiceInfo(name, locale));
+      }
+      list.sort((VoiceInfo a, VoiceInfo b) {
+        int score(VoiceInfo v) {
+          if (v.isEgyptian) return 0;
+          if (v.isGulf) return 1;
+          return 2;
+        }
+
+        final int byScore = score(a).compareTo(score(b));
+        return byScore != 0 ? byScore : a.name.compareTo(b.name);
+      });
+      return list;
+    } catch (_) {
+      return <VoiceInfo>[];
+    }
+  }
+
+  Future<String> _pickAutoVoice() async {
+    if (_checkedVoices) return _autoVoice;
+    _checkedVoices = true;
+    final List<VoiceInfo> arabic = await _allVoices();
+    _arabicAvailable = arabic.isNotEmpty;
+    if (arabic.isEmpty) {
+      _autoVoice = '';
+      _problem = l.t(
+        'مفيش صوت عربي متسطّب على الجهاز، فالصوت الحالي بيقرا العربي غلط '
+            '(بيطوّل الحروف). نزّل صوت عربي من: إعدادات الجهاز ← النظام ← '
+            'اللغات والإدخال ← تحويل النص لكلام ← تثبيت بيانات الصوت ← عربي.',
+        'No Arabic voice is installed on this device, so the current voice '
+            'reads Arabic wrong (stretching the letters). Install one from: '
+            'device Settings > System > Languages & input > Text-to-speech '
+            'output > Install voice data > Arabic.',
+      );
+    } else {
+      _autoVoice = arabic.first.name;
+      _problem = null;
+    }
+    return _autoVoice;
+  }
 
   Future<void> _prepare() async {
     if (_ready) return;
     _ready = true;
     try {
+      // ar-EG الأول: النطق المصري هو اللي بيفهم «السلام عليكم» صح.
       await _tts.setLanguage('ar-EG');
       await _tts.setSpeechRate(_rate);
       await _tts.setPitch(_pitch);
+      await _tts.awaitSpeakCompletion(false);
+      final String auto = await _pickAutoVoice();
+      if (_voice.isEmpty && auto.isNotEmpty) {
+        await _tts.setVoice(<String, String>{'name': auto});
+      }
     } catch (_) {
-      // لو النطق العربي مش مدعوم، بنكمل بالإعدادات الافتراضية.
+      // لو المحرّك رفض إعداد، بنكمل بالباقي.
     }
   }
 
@@ -4316,10 +4843,16 @@ class DeviceVoice implements Voice {
     _pitch = pitch.clamp(0.5, 2.0);
     _voice = voiceName;
     try {
+      await _tts.setLanguage('ar-EG');
       await _tts.setSpeechRate(_rate);
       await _tts.setPitch(_pitch);
       if (_voice.isNotEmpty) {
         await _tts.setVoice(<String, String>{'name': _voice});
+      } else {
+        final String auto = await _pickAutoVoice();
+        if (auto.isNotEmpty) {
+          await _tts.setVoice(<String, String>{'name': auto});
+        }
       }
     } catch (_) {
       // مش كل الأجهزة بتقبل التغيير، مش مشكلة.
@@ -4327,32 +4860,17 @@ class DeviceVoice implements Voice {
   }
 
   @override
-  Future<List<String>> voices() async {
-    try {
-      final dynamic raw = await _tts.getVoices;
-      if (raw is! List) return <String>[];
-      final List<String> names = <String>[];
-      for (final dynamic item in raw) {
-        if (item is Map) {
-          final String locale = (item['locale'] ?? '').toString();
-          final String name = (item['name'] ?? '').toString();
-          if (name.isEmpty) continue;
-          if (locale.toLowerCase().startsWith('ar')) names.add(name);
-        }
-      }
-      return names;
-    } catch (_) {
-      return <String>[];
-    }
-  }
+  Future<List<VoiceInfo>> voices() => _allVoices();
 
   @override
   Future<void> speak(String text) async {
-    if (text.trim().isEmpty) return;
+    // التنضيف قبل النطق: ده اللي بيمنع «السالامو عالاييكوووم».
+    final String clean = speakableText(text);
+    if (clean.isEmpty) return;
     await _prepare();
     try {
       await _tts.stop();
-      await _tts.speak(text);
+      await _tts.speak(clean);
     } catch (_) {
       // الصوت ميزة إضافية: لو فشل مش بنوقف الرد.
     }
@@ -4424,13 +4942,13 @@ Future<void> main() async {
   ErrorWidget.builder = (FlutterErrorDetails details) => Directionality(
         textDirection: TextDirection.rtl,
         child: Container(
-          color: Colors.black,
+          color: Ink.paper,
           alignment: Alignment.center,
           padding: EdgeInsets.all(24),
           child: Text(
             'حصلت مشكلة في الشاشة دي. اقفل التطبيق وافتحه تاني.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white70, fontSize: 14),
+            style: TextStyle(color: Ink.ink70, fontSize: 14),
           ),
         ),
       );
@@ -4453,21 +4971,115 @@ Future<void> main() async {
   runApp(JostarikaApp(state: state));
 }
 
+/// ألوان التطبيق: أبيض وأسود بس. مفيش ولا لون تاني في أي شاشة.
+class Ink {
+  const Ink._();
+
+  /// الخلفية البيضا.
+  static const Color paper = Color(0xFFFFFFFF);
+
+  /// الحبر الأسود: كل الكلام والأيقونات.
+  static const Color ink = Color(0xFF111114);
+
+  static const Color ink70 = Color(0xB3111114);
+  static const Color ink60 = Color(0x99111114);
+  static const Color ink54 = Color(0x8A111114);
+  static const Color ink38 = Color(0x61111114);
+
+  /// خط رفيع جداً للحدود.
+  static const Color hairline = Color(0x1F111114);
+  static const Color hairlineSoft = Color(0x12111114);
+
+  /// خلفية كارت الكود: أسود، والكلام أبيض.
+  static const Color codeBg = Color(0xF2111114);
+  static const Color codeFg = Color(0xFFF7F7F8);
+  static const Color codeMuted = Color(0x8AF7F7F8);
+  static const Color codeBorder = Color(0x1FFFFFFF);
+}
+
 ThemeData buildTheme() {
-  final ColorScheme scheme = ColorScheme.fromSeed(
-    seedColor: Color(0xFF8C6BFF),
-    brightness: Brightness.dark,
-  ).copyWith(surface: Color(0xFF0B0B0C));
+  const ColorScheme scheme = ColorScheme.light(
+    primary: Ink.ink,
+    onPrimary: Ink.paper,
+    secondary: Ink.ink,
+    onSecondary: Ink.paper,
+    surface: Ink.paper,
+    onSurface: Ink.ink,
+    error: Color(0xFF2C2C31),
+    onError: Ink.paper,
+    outline: Ink.hairline,
+    shadow: Color(0x14111114),
+  );
   return ThemeData(
     useMaterial3: true,
+    brightness: Brightness.light,
     colorScheme: scheme,
-    scaffoldBackgroundColor: Colors.black,
-    appBarTheme: AppBarTheme(
-      backgroundColor: scheme.surface,
+    scaffoldBackgroundColor: Ink.paper,
+    canvasColor: Ink.paper,
+    dividerColor: Ink.hairline,
+    iconTheme: const IconThemeData(color: Ink.ink),
+    appBarTheme: const AppBarTheme(
+      backgroundColor: Ink.paper,
+      foregroundColor: Ink.ink,
       surfaceTintColor: Colors.transparent,
+      elevation: 0,
       centerTitle: false,
     ),
-    snackBarTheme: SnackBarThemeData(behavior: SnackBarBehavior.floating),
+    snackBarTheme: const SnackBarThemeData(
+      behavior: SnackBarBehavior.floating,
+      backgroundColor: Ink.ink,
+      contentTextStyle: TextStyle(color: Ink.paper, fontSize: 13),
+    ),
+    bottomSheetTheme: const BottomSheetThemeData(
+      backgroundColor: Ink.paper,
+      surfaceTintColor: Colors.transparent,
+    ),
+    dialogTheme: const DialogThemeData(
+      backgroundColor: Ink.paper,
+      surfaceTintColor: Colors.transparent,
+    ),
+    listTileTheme: const ListTileThemeData(
+      iconColor: Ink.ink70,
+      textColor: Ink.ink,
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(foregroundColor: Ink.ink),
+    ),
+    filledButtonTheme: FilledButtonThemeData(
+      style: FilledButton.styleFrom(
+        backgroundColor: Ink.ink,
+        foregroundColor: Ink.paper,
+      ),
+    ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        foregroundColor: Ink.ink,
+        side: const BorderSide(color: Ink.hairline),
+      ),
+    ),
+    inputDecorationTheme: const InputDecorationTheme(
+      labelStyle: TextStyle(color: Ink.ink60),
+      hintStyle: TextStyle(color: Ink.ink38),
+      enabledBorder: OutlineInputBorder(
+        borderSide: BorderSide(color: Ink.hairline),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderSide: BorderSide(color: Ink.ink, width: 1.4),
+      ),
+    ),
+    sliderTheme: const SliderThemeData(
+      activeTrackColor: Ink.ink,
+      thumbColor: Ink.ink,
+      inactiveTrackColor: Ink.hairline,
+    ),
+    progressIndicatorTheme: const ProgressIndicatorThemeData(color: Ink.ink),
+    chipTheme: ChipThemeData(
+      backgroundColor: Ink.paper,
+      selectedColor: Ink.ink,
+      labelStyle: const TextStyle(color: Ink.ink, fontSize: 12),
+      secondaryLabelStyle: const TextStyle(color: Ink.paper, fontSize: 12),
+      side: const BorderSide(color: Ink.hairline),
+    ),
   );
 }
 
@@ -4493,7 +5105,7 @@ class JostarikaApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: buildTheme(),
       darkTheme: buildTheme(),
-      themeMode: ThemeMode.dark,
+      themeMode: ThemeMode.light,
       locale: Locale(state.settings.arabic ? 'ar' : 'en'),
       supportedLocales: const <Locale>[Locale('ar'), Locale('en')],
       localizationsDelegates: const <LocalizationsDelegate<dynamic>>[
@@ -4539,59 +5151,33 @@ class Gradient extends StatefulWidget {
 
 class _GradientState extends State<Gradient>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _spin = AnimationController(
+  // حركة بطيئة جداً (٤٠ ثانية للفة) عشان تبان زي مية بتتحرك، مش وميض.
+  late final AnimationController _drift = AnimationController(
     vsync: this,
-    duration: Duration(seconds: 16),
+    duration: const Duration(seconds: 40),
   )..repeat();
 
   @override
   void dispose() {
-    _spin.dispose();
+    _drift.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
-      animation: _spin,
+      animation: _drift,
       builder: (BuildContext context, Widget? child) {
-        final double t = _spin.value;
-        final double angle = t * 2 * math.pi;
         return DecoratedBox(
-          decoration: BoxDecoration(
-            color: Colors.black,
-            gradient: LinearGradient(
-              begin: Alignment(-1.4 + 2.8 * t, -1),
-              end: Alignment(1.4 - 2.8 * t, 1),
-              colors: const <Color>[
-                Color(0xFF000000),
-                Color(0xFF3A3A44),
-                Color(0xFF000000),
-              ],
-              stops: const <double>[0.0, 0.5, 1.0],
-              transform: GradientRotation(angle),
-            ),
-          ),
+          decoration: const BoxDecoration(color: Ink.paper),
           child: Stack(
             fit: StackFit.expand,
             children: <Widget>[
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: RadialGradient(
-                    center: Alignment(
-                      math.sin(angle) * 0.85,
-                      -0.4 + math.cos(angle) * 0.4,
-                    ),
-                    radius: 0.9,
-                    colors: <Color>[
-                      Colors.white.withValues(alpha: 0.10),
-                      Colors.transparent,
-                    ],
-                  ),
-                ),
+              // نقط الحبر الشفافة اللي بتتحرك. في RepaintBoundary لوحدها عشان
+              // الشاشة اللي فوقها مش تترسم معاها ٦٠ مرة في الثانية.
+              RepaintBoundary(
+                child: CustomPaint(painter: _WaterPainter(_drift.value)),
               ),
-              // الخلفية بتترسم ٦٠ مرة في الثانية؛ الحد ده بيمنعها من إنها
-              // تخلّي الشات كله يتعاد رسمه معاها.
               RepaintBoundary(child: child ?? SizedBox.shrink()),
             ],
           ),
@@ -4602,9 +5188,49 @@ class _GradientState extends State<Gradient>
   }
 }
 
-// ---------------------------------------------------------------------------
-// الترحيب: 3 صفحات عن المساعد نفسه
-// ---------------------------------------------------------------------------
+/// خلفية بيضا فيها كذا بقعة حبر سودة شفافة بتتحرك ببطء في مسارات متداخلة.
+class _WaterPainter extends CustomPainter {
+  const _WaterPainter(this.t);
+
+  final double t;
+
+  static const List<List<double>> _spots = <List<double>>[
+    // x speed, y speed, x phase, y phase, radius (نسبة من أصغر ضلع), شفافية
+    <double>[0.13, 0.09, 0.00, 0.25, 0.62, 0.075],
+    <double>[0.09, 0.15, 0.35, 0.00, 0.48, 0.060],
+    <double>[0.17, 0.11, 0.70, 0.55, 0.54, 0.050],
+    <double>[0.11, 0.07, 0.20, 0.80, 0.40, 0.055],
+    <double>[0.07, 0.19, 0.85, 0.40, 0.34, 0.045],
+  ];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = Ink.paper);
+    if (size.isEmpty) return;
+    final double side = size.shortestSide;
+    for (final List<double> spot in _spots) {
+      final double x =
+          0.5 + 0.36 * math.sin(2 * math.pi * (spot[0] * t + spot[2]));
+      final double y =
+          0.5 + 0.34 * math.cos(2 * math.pi * (spot[1] * t + spot[3]));
+      final Offset center = Offset(size.width * x, size.height * y);
+      final double radius = side * spot[4];
+      final Paint paint = Paint()
+        ..shader = RadialGradient(
+          colors: <Color>[
+            Ink.ink.withValues(alpha: spot[5]),
+            Ink.ink.withValues(alpha: spot[5] * 0.45),
+            Ink.ink.withValues(alpha: 0),
+          ],
+          stops: const <double>[0.0, 0.55, 1.0],
+        ).createShader(Rect.fromCircle(center: center, radius: radius));
+      canvas.drawCircle(center, radius, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_WaterPainter oldDelegate) => oldDelegate.t != t;
+}
 
 class Page {
   const Page(this.title, this.titleEn, this.body, this.bodyEn, this.icon);
@@ -4682,7 +5308,7 @@ class _WelcomeState extends State<Welcome> {
   Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: Ink.paper,
       body: Gradient(
         child: SafeArea(
           child: Column(
@@ -4706,13 +5332,13 @@ class _WelcomeState extends State<Welcome> {
                       child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: <Widget>[
-                          Icon(page.icon, size: 76, color: Colors.white),
+                          Icon(page.icon, size: 76, color: Ink.ink),
                           SizedBox(height: 28),
                           Text(
                             page.titleLabel,
                             textAlign: TextAlign.center,
                             style: TextStyle(
-                              color: Colors.white,
+                              color: Ink.ink,
                               fontSize: 24,
                               fontWeight: FontWeight.bold,
                             ),
@@ -4722,7 +5348,7 @@ class _WelcomeState extends State<Welcome> {
                             page.bodyLabel,
                             textAlign: TextAlign.center,
                             style: TextStyle(
-                              color: Colors.white70,
+                              color: Ink.ink70,
                               fontSize: 15,
                               height: 1.7,
                             ),
@@ -4743,7 +5369,7 @@ class _WelcomeState extends State<Welcome> {
                       width: i == _index ? 22 : 8,
                       height: 8,
                       decoration: BoxDecoration(
-                        color: i == _index ? Colors.white : Colors.white38,
+                        color: i == _index ? Ink.ink : Ink.ink38,
                         borderRadius: BorderRadius.circular(4),
                       ),
                     ),
@@ -4788,6 +5414,73 @@ String formatWhen(DateTime time, {DateTime? now}) {
 
 // ---------------------------------------------------------------------------
 // شاشة الشات
+/// علامة واضحة إن التطبيق بيبعت وبيستنى الرد: فقاعة صغيرة فيها تلات نقط
+/// بتتحرك بالدور، مش دايرة فاضية بتلف.
+class TypingDots extends StatefulWidget {
+  const TypingDots({super.key});
+
+  @override
+  State<TypingDots> createState() => _TypingDotsState();
+}
+
+class _TypingDotsState extends State<TypingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pulse = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _pulse.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      key: const Key('typingDots'),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+      decoration: BoxDecoration(
+        color: Ink.ink.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Ink.hairline),
+      ),
+      child: AnimatedBuilder(
+        animation: _pulse,
+        builder: (BuildContext context, Widget? child) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              for (int i = 0; i < 3; i++)
+                Padding(
+                  padding: EdgeInsetsDirectional.only(end: i == 2 ? 0 : 3),
+                  child: Opacity(
+                    opacity: _dotOpacity(i),
+                    child: Container(
+                      width: 4,
+                      height: 4,
+                      decoration: const BoxDecoration(
+                        color: Ink.ink,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  double _dotOpacity(int index) {
+    final double phase = (_pulse.value + index * 0.22) % 1.0;
+    final double wave = phase < 0.5 ? phase * 2 : (1 - phase) * 2;
+    return 0.25 + 0.75 * wave;
+  }
+}
+
 // ---------------------------------------------------------------------------
 
 class ChatScreen extends StatefulWidget {
@@ -4812,7 +5505,8 @@ class _ChatScreenState extends State<ChatScreen> {
   late final ChatApi _api = widget.api ?? ChatApi();
   late final Voice _voice = widget.voice ?? DeviceVoice();
   late final PhotoPicker _photos = widget.photos ?? const DevicePhotoPicker();
-  PickedPhoto? _pending;
+  PickedAttachment? _pending;
+  static const AttachmentPicker _attachments = AttachmentPicker();
   final TextEditingController _input = TextEditingController();
   final ScrollController _scroll = ScrollController();
   final Map<int, GlobalKey> _keys = <int, GlobalKey>{};
@@ -5012,20 +5706,70 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _attach() async {
     if (_sending) return;
-    // بنتأكد من الموديل الشغال قبل ما نفتح المعرض أصلاً.
-    if (!_state.settings.activeVision) {
-      _setError(kNoVisionMessage());
-      return;
-    }
+    final String? kind = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (BuildContext context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            ListTile(
+              key: const Key('attachImage'),
+              leading: const Icon(Icons.image_outlined),
+              title: Text(l.t('صورة', 'Image')),
+              onTap: () => Navigator.of(context).pop('image'),
+            ),
+            ListTile(
+              key: const Key('attachVideo'),
+              leading: const Icon(Icons.videocam_outlined),
+              title: Text(l.t('فيديو', 'Video')),
+              subtitle: Text(
+                l.t('لموديلات Gemini فقط', 'Gemini models only'),
+                style: const TextStyle(fontSize: 11, color: Ink.ink38),
+              ),
+              onTap: () => Navigator.of(context).pop('video'),
+            ),
+            ListTile(
+              key: const Key('attachFile'),
+              leading: const Icon(Icons.attach_file),
+              title: Text(l.t('ملف', 'File')),
+              subtitle: Text(
+                l.t('PDF أو Word أو أي ملف', 'PDF, Word or any file'),
+                style: const TextStyle(fontSize: 11, color: Ink.ink38),
+              ),
+              onTap: () => Navigator.of(context).pop('file'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (kind == null || !mounted) return;
     try {
-      final PickedPhoto? photo = await _photos.pick();
-      if (!mounted || photo == null) return;
+      final PickedAttachment? picked = kind == 'image'
+          ? await _photoAttachment()
+          : await _attachments.pick(kind);
+      if (!mounted || picked == null) return;
+      // الملف العادي مش بيتبعت للمزوّد، فبنقول السبب قبل ما يتحط في الشات.
+      if (picked.kind == 'file') {
+        _setProblem(AppError(kFileNotSupported(), blocking: true));
+        return;
+      }
+      if (picked.kind == 'video' &&
+          _state.settings.active?.provider != 'gemini') {
+        _setProblem(AppError(kVideoNeedsGemini(), blocking: true));
+        return;
+      }
+      if (picked.kind == 'image' && !_state.settings.activeVision) {
+        _setProblem(AppError(kNoVisionMessage(), blocking: true));
+        return;
+      }
       setState(() {
-        _pending = photo;
+        _pending = picked;
         _errorByChat.remove(_openChatId);
+        _rejectionByChat.remove(_openChatId);
       });
     } on AppError catch (error) {
-      _setError(error.message);
+      _setProblem(error);
     } catch (_) {
       _setError(
         l.t(
@@ -5034,6 +5778,29 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
       );
     }
+  }
+
+  /// الصور بتمر على منتقي الصور القديم (بصغّر وبفحص النوع)، وبنلفّها كمرفق.
+  Future<PickedAttachment?> _photoAttachment() async {
+    final PickedPhoto? photo = await _photos.pick();
+    if (photo == null) return null;
+    checkAttachmentSize(photo.bytes.length, 'image');
+    return PickedAttachment(
+      bytes: photo.bytes,
+      mime: photo.mime,
+      name: 'صورة.${photo.mime.split('/').last}',
+      kind: 'image',
+    );
+  }
+
+  /// بيحط المشكلة في الشات بنفس شكل بلوك التفاصيل.
+  void _setProblem(AppError error) {
+    if (!mounted) return;
+    final String chatId = _openChatId;
+    setState(() {
+      _errorByChat[chatId] = error.message;
+      _rejectionByChat[chatId] = problemFor(error);
+    });
   }
 
   /// بتشغّل دور واحد (رسالة وردها) في المحادثة المفتوحة. بترجع فوراً لو فيه
@@ -5066,11 +5833,8 @@ class _ChatScreenState extends State<ChatScreen> {
       if (mounted) {
         setState(() {
           _errorByChat[chatId] = error.message;
-          if (error.rejection == null) {
-            _rejectionByChat.remove(chatId);
-          } else {
-            _rejectionByChat[chatId] = error.rejection!;
-          }
+          // كل مشكلة بتاخد بلوك التفاصيل، مشاكل المفتاح بس.
+          _rejectionByChat[chatId] = problemFor(error);
         });
       }
       await _dropHandsFree();
@@ -5104,16 +5868,25 @@ class _ChatScreenState extends State<ChatScreen> {
     final String chatId = _openChatId;
     if (chatId.isEmpty || _turns.containsKey(chatId)) return;
     String text = (preset ?? _input.text).trim();
-    final PickedPhoto? photo = preset == null ? _pending : null;
+    final PickedAttachment? photo = preset == null ? _pending : null;
     if (text.isEmpty && photo == null) return;
     final int? editing = _editing;
     if (photo != null && editing == null) {
-      if (!_state.settings.activeVision) {
-        // مفيش إرسال. الصورة بتفضل مرفقة لحد ما يغيّر النموذج.
-        _setError(kNoVisionMessage());
+      if (photo.kind == 'image' && !_state.settings.activeVision) {
+        // مفيش إرسال. المرفق بيفضل في الشات لحد ما يغيّر النموذج.
+        _setProblem(AppError(kNoVisionMessage(), blocking: true));
         return;
       }
-      if (text.isEmpty) text = l.t('اشرحلي الصورة دي.', 'Describe this image.');
+      if (photo.kind == 'video' &&
+          _state.settings.active?.provider != 'gemini') {
+        _setProblem(AppError(kVideoNeedsGemini(), blocking: true));
+        return;
+      }
+      if (text.isEmpty) {
+        text = photo.kind == 'video'
+            ? l.t('شوف الفيديو ده وقولي إيه اللي فيه.', 'Watch this video and tell me what is in it.')
+            : l.t('اشرحلي الصورة دي.', 'Describe this image.');
+      }
     }
     if (text.isEmpty) return;
     if (text.length > kMaxMessageChars) {
@@ -5150,6 +5923,9 @@ class _ChatScreenState extends State<ChatScreen> {
           at: DateTime.now(),
           image: photo?.bytes,
           imageMime: photo?.mime ?? 'image/jpeg',
+          attachmentName: photo?.name ?? '',
+          attachmentKind: photo?.kind ?? '',
+          attachmentSize: photo?.size ?? 0,
         ),
         epoch: epoch,
         chatId: id,
@@ -5511,7 +6287,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final ColorScheme scheme = Theme.of(context).colorScheme;
     final Persona persona = _state.persona;
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: Ink.paper,
       body: Gradient(
         child: SafeArea(
           child: Column(
@@ -5524,13 +6300,13 @@ class _ChatScreenState extends State<ChatScreen> {
                       tooltip: l.t('المحادثات', 'Chats'),
                       visualDensity: VisualDensity.compact,
                       onPressed: _openChats,
-                      icon: Icon(Icons.menu, color: Colors.white70),
+                      icon: Icon(Icons.menu, color: Ink.ink70),
                     ),
                     Text(
                       kName,
                       maxLines: 1,
                       style: TextStyle(
-                        color: Colors.white,
+                        color: Ink.ink,
                         fontSize: 19,
                         fontWeight: FontWeight.bold,
                       ),
@@ -5551,7 +6327,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       onPressed: _toggleMute,
                       icon: Icon(
                         _muted ? Icons.volume_off : Icons.volume_up,
-                        color: Colors.white70,
+                        color: Ink.ink70,
                       ),
                     ),
                   ],
@@ -5576,14 +6352,14 @@ class _ChatScreenState extends State<ChatScreen> {
                       visualDensity: VisualDensity.compact,
                       onPressed: _openSearch,
                       icon: Icon(Icons.search,
-                          size: 20, color: Colors.white70),
+                          size: 20, color: Ink.ink70),
                     ),
                     IconButton(
                       tooltip: l.t('الإعدادات', 'Settings'),
                       visualDensity: VisualDensity.compact,
                       onPressed: _openSettings,
                       icon: Icon(Icons.tune,
-                          size: 20, color: Colors.white70),
+                          size: 20, color: Ink.ink70),
                     ),
                     IconButton(
                       tooltip: _handsFree
@@ -5594,7 +6370,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       icon: Icon(
                         _handsFree ? Icons.record_voice_over : Icons.headphones,
                         size: 20,
-                        color: _handsFree ? scheme.primary : Colors.white70,
+                        color: _handsFree ? scheme.primary : Ink.ink70,
                       ),
                     ),
                   ],
@@ -5603,18 +6379,18 @@ class _ChatScreenState extends State<ChatScreen> {
               if (_state.hidden)
                 Container(
                   width: double.infinity,
-                  color: Colors.white.withValues(alpha: 0.06),
+                  color: Ink.ink.withValues(alpha: 0.06),
                   padding:
                       EdgeInsets.symmetric(horizontal: 14, vertical: 6),
                   child: Row(
                     children: <Widget>[
                       Icon(Icons.lock_outline,
-                          size: 15, color: Colors.white54),
+                          size: 15, color: Ink.ink54),
                       SizedBox(width: 8),
                       Expanded(
                         child: Text(
                           l.t('شات خفي — مش بيتحفظ ولا بيدخل الذاكرة', 'Hidden chat - not saved, never touches memory'),
-                          style: TextStyle(color: Colors.white70, fontSize: 12),
+                          style: TextStyle(color: Ink.ink70, fontSize: 12),
                         ),
                       ),
                       TextButton(
@@ -5655,15 +6431,11 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: <Widget>[
-                      SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                      SizedBox(width: 8),
+                      const TypingDots(),
+                      const SizedBox(width: 8),
                       Text(
-                        l.t('بيكتب…', 'Writing…'),
-                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                        l.t('بيبعت وبيكتب…', 'Sending and writing…'),
+                        style: const TextStyle(color: Ink.ink54, fontSize: 12),
                       ),
                       SizedBox(width: 4),
                       TextButton.icon(
@@ -5710,7 +6482,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Text(
                     _state.saveError!,
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                    style: TextStyle(color: Ink.ink38, fontSize: 11),
                   ),
                 )
               else if (_note != null)
@@ -5720,7 +6492,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     _note!,
                     textAlign: TextAlign.center,
                     style:
-                        TextStyle(color: Colors.white38, fontSize: 11),
+                        TextStyle(color: Ink.ink38, fontSize: 11),
                   ),
                 ),
               if (_state.degraded && _error == null)
@@ -5733,7 +6505,7 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                     key: const Key('degradedStorage'),
                     textAlign: TextAlign.center,
-                    style: TextStyle(color: Colors.white38, fontSize: 11),
+                    style: TextStyle(color: Ink.ink38, fontSize: 11),
                   ),
                 ),
               if (_handsFree)
@@ -5758,14 +6530,14 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Container(
                     padding: EdgeInsets.fromLTRB(12, 4, 4, 4),
                     decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.08),
+                      color: Ink.ink.withValues(alpha: 0.08),
                       borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: Colors.white24),
+                      border: Border.all(color: Ink.hairline),
                     ),
                     child: Row(
                       children: <Widget>[
                         Icon(Icons.content_paste,
-                            size: 16, color: Colors.white54),
+                            size: 16, color: Ink.ink54),
                         SizedBox(width: 8),
                         Expanded(
                           child: Text(
@@ -5776,7 +6548,7 @@ class _ChatScreenState extends State<ChatScreen> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              color: Colors.white70,
+                              color: Ink.ink70,
                               fontSize: 11,
                             ),
                           ),
@@ -5817,12 +6589,12 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Row(
                     children: <Widget>[
                       Icon(Icons.edit_outlined,
-                          size: 15, color: Colors.white70),
+                          size: 15, color: Ink.ink70),
                       SizedBox(width: 8),
                       Expanded(
                         child: Text(
                           l.t('بتعدل رسالتك — اللي بعدها هيتشال', 'Editing your message - what follows will be removed'),
-                          style: TextStyle(color: Colors.white70, fontSize: 12),
+                          style: TextStyle(color: Ink.ink70, fontSize: 12),
                         ),
                       ),
                       TextButton(
@@ -5839,17 +6611,47 @@ class _ChatScreenState extends State<ChatScreen> {
                     alignment: AlignmentDirectional.centerStart,
                     child: Stack(
                       children: <Widget>[
-                        ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Image.memory(
-                            _pending!.bytes,
-                            key: const Key('pendingImage'),
-                            height: 72,
-                            width: 72,
-                            cacheWidth: 216,
-                            fit: BoxFit.cover,
+                        if (_pending!.kind == 'image')
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: Image.memory(
+                              _pending!.bytes,
+                              key: const Key('pendingImage'),
+                              height: 72,
+                              width: 72,
+                              cacheWidth: 216,
+                              fit: BoxFit.cover,
+                            ),
+                          )
+                        else
+                          Container(
+                            key: const Key('pendingAttachment'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 8,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Ink.ink.withValues(alpha: 0.05),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: Ink.hairline),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: <Widget>[
+                                Icon(
+                                  _pending!.kind == 'video'
+                                      ? Icons.videocam_outlined
+                                      : Icons.insert_drive_file_outlined,
+                                  size: 16,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  '${_pending!.name} · ${humanSize(_pending!.size)}',
+                                  style: const TextStyle(fontSize: 11),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
                         PositionedDirectional(
                           top: 0,
                           end: 0,
@@ -5858,8 +6660,8 @@ class _ChatScreenState extends State<ChatScreen> {
                             onTap: () => setState(() => _pending = null),
                             child: const CircleAvatar(
                               radius: 11,
-                              backgroundColor: Colors.black87,
-                              child: Icon(Icons.close, size: 14, color: Colors.white),
+                              backgroundColor: Ink.ink,
+                              child: Icon(Icons.close, size: 14, color: Ink.paper),
                             ),
                           ),
                         ),
@@ -5900,25 +6702,25 @@ class ModelCapsule extends StatelessWidget {
       child: Container(
         padding: EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.08),
+          color: Ink.ink.withValues(alpha: 0.08),
           borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Colors.white24),
+          border: Border.all(color: Ink.hairline),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: <Widget>[
-            Icon(Icons.auto_awesome, size: 14, color: Colors.white70),
+            Icon(Icons.auto_awesome, size: 14, color: Ink.ink70),
             SizedBox(width: 6),
             Flexible(
               child: Text(
                 label,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: TextStyle(color: Colors.white, fontSize: 12),
+                style: TextStyle(color: Ink.ink, fontSize: 12),
               ),
             ),
             SizedBox(width: 2),
-            Icon(Icons.expand_more, size: 16, color: Colors.white70),
+            Icon(Icons.expand_more, size: 16, color: Ink.ink70),
           ],
         ),
       ),
@@ -5944,56 +6746,67 @@ class Bubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final bool mine = message.fromUser;
-    final ColorScheme scheme = Theme.of(context).colorScheme;
     return Align(
       alignment: mine ? Alignment.centerRight : Alignment.centerLeft,
       child: GestureDetector(
         onLongPress: onLongPress,
         child: Container(
-          margin: EdgeInsets.symmetric(vertical: 5),
-          padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          constraints: BoxConstraints(
-            maxWidth: MediaQuery.sizeOf(context).width * 0.82,
-          ),
-          // تدرّج جوه الفقاعة بيفصلها عن خلفية الصفحة، بدل اللون الواحد
-          // اللي كان بيبان ملزوق في الخلفية.
+          margin: const EdgeInsets.symmetric(vertical: 5),
           decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: AlignmentDirectional.topStart,
-              end: AlignmentDirectional.bottomEnd,
-              colors: mine
-                  ? <Color>[
-                      scheme.primary.withValues(alpha: 0.95),
-                      scheme.primary.withValues(alpha: 0.55),
-                    ]
-                  : <Color>[
-                      Colors.white.withValues(alpha: 0.18),
-                      Colors.white.withValues(alpha: 0.07),
-                    ],
-            ),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(
-              color: highlight
-                  ? Colors.amberAccent
-                  : Colors.white.withValues(alpha: 0.12),
-              width: highlight ? 2 : 1,
-            ),
+            borderRadius: BorderRadius.circular(20),
             boxShadow: <BoxShadow>[
               BoxShadow(
-                color: Colors.black.withValues(alpha: 0.35),
-                blurRadius: 10,
-                offset: Offset(0, 3),
+                color: Ink.ink.withValues(alpha: 0.05),
+                blurRadius: 14,
+                offset: const Offset(0, 4),
               ),
             ],
           ),
-          child: _content(context),
+          // فقاعة زجاجية: شفافة، وبتعمل بلور للخلفية اللي وراها، وحد رفيع
+          // أسود. رسايلي بتبقى أغمق شوية من ردوده.
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(20),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 10,
+                ),
+                constraints: BoxConstraints(
+                  maxWidth: MediaQuery.sizeOf(context).width * 0.82,
+                ),
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: AlignmentDirectional.topStart,
+                    end: AlignmentDirectional.bottomEnd,
+                    colors: mine
+                        ? <Color>[
+                            Ink.ink.withValues(alpha: 0.10),
+                            Ink.ink.withValues(alpha: 0.045),
+                          ]
+                        : <Color>[
+                            Ink.paper.withValues(alpha: 0.74),
+                            Ink.paper.withValues(alpha: 0.46),
+                          ],
+                  ),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(
+                    color: highlight ? Ink.ink : Ink.hairline,
+                    width: highlight ? 2 : 1,
+                  ),
+                ),
+                child: _content(context),
+              ),
+            ),
+          ),
         ),
       ),
     );
   }
 
   Widget _content(BuildContext context) {
-    const TextStyle style = TextStyle(color: Colors.white, fontSize: 15, height: 1.5);
+    const TextStyle style = TextStyle(color: Ink.ink, fontSize: 15, height: 1.5);
     final List<Widget> kids = <Widget>[];
     if (message.image != null) {
       kids.add(
@@ -6020,7 +6833,46 @@ class Bubble extends StatelessWidget {
           padding: const EdgeInsets.only(bottom: 6),
           child: Text(
             l.t('صورة (مش محفوظة بعد قفل التطبيق)', 'Image (not kept after the app closes)'),
-            style: const TextStyle(color: Colors.white60, fontSize: 12),
+            style: const TextStyle(color: Ink.ink60, fontSize: 12),
+          ),
+        ),
+      );
+    }
+    // الفيديو والملفات بتظهر كشريحة في الشات، مش صورة.
+    if (message.attachmentKind == 'video' ||
+        message.attachmentKind == 'file') {
+      kids.add(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Container(
+            key: const Key('attachmentChip'),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: Ink.ink.withValues(alpha: 0.05),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: Ink.hairline),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(
+                  message.attachmentKind == 'video'
+                      ? Icons.videocam_outlined
+                      : Icons.insert_drive_file_outlined,
+                  size: 15,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    message.attachmentSize > 0
+                        ? '${message.attachmentName} · ${humanSize(message.attachmentSize)}'
+                        : message.attachmentName,
+                    style: const TextStyle(fontSize: 11),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -6044,7 +6896,7 @@ class Bubble extends StatelessWidget {
           child: Text(
             l.t('الكود ده ماتشغّلش ولا اتجمّع هنا. راجعه وجرّبه قبل ما تعتمد عليه.', 'This code was not run or compiled here. Review and test it before relying on it.'),
             key: const Key('codeNotRun'),
-            style: const TextStyle(color: Colors.white54, fontSize: 11),
+            style: const TextStyle(color: Ink.ink54, fontSize: 11),
           ),
         ),
       );
@@ -6069,9 +6921,9 @@ class CodeCard extends StatelessWidget {
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 6),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.45),
+        color: Ink.codeBg,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.white24),
+        border: Border.all(color: Ink.codeBorder),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -6087,19 +6939,19 @@ class CodeCard extends StatelessWidget {
                       part.name,
                       key: const Key('codeName'),
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold),
+                      style: const TextStyle(color: Ink.codeFg, fontSize: 12, fontWeight: FontWeight.bold),
                     ),
                   ),
                 ),
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Text(part.lang, key: const Key('codeLang'), style: const TextStyle(color: Colors.white54, fontSize: 11)),
+                  child: Text(part.lang, key: const Key('codeLang'), style: const TextStyle(color: Ink.codeMuted, fontSize: 11)),
                 ),
                 TextButton.icon(
                   key: const Key('copyFile'),
                   style: TextButton.styleFrom(
                     visualDensity: VisualDensity.compact,
-                    foregroundColor: Colors.white,
+                    foregroundColor: Ink.codeFg,
                   ),
                   onPressed: () async {
                     await Clipboard.setData(ClipboardData(text: part.text));
@@ -6124,7 +6976,7 @@ class CodeCard extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
               child: SelectableText(
                 part.text,
-                style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5, height: 1.4, color: Colors.white),
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 12.5, height: 1.4, color: Ink.codeFg),
               ),
             ),
           ),
@@ -6167,9 +7019,9 @@ class Composer extends StatelessWidget {
       child: Container(
         padding: EdgeInsets.symmetric(horizontal: 6, vertical: 6),
         decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.08),
+          color: Ink.ink.withValues(alpha: 0.08),
           borderRadius: BorderRadius.circular(28),
-          border: Border.all(color: Colors.white24),
+          border: Border.all(color: Ink.hairline),
         ),
         child: Row(
           children: <Widget>[
@@ -6183,7 +7035,7 @@ class Composer extends StatelessWidget {
               ),
               icon: Icon(
                 listening ? Icons.stop : Icons.mic_none,
-                color: Colors.white,
+                color: Ink.ink,
               ),
             ),
             if (onAttach != null)
@@ -6193,7 +7045,7 @@ class Composer extends StatelessWidget {
                 visualDensity: VisualDensity.compact,
                 onPressed: busy ? null : onAttach,
                 icon: Icon(Icons.add_photo_alternate_outlined,
-                    size: 22, color: Colors.white70),
+                    size: 22, color: Ink.ink70),
               ),
             if (onPrompts != null)
               IconButton(
@@ -6201,7 +7053,7 @@ class Composer extends StatelessWidget {
                 visualDensity: VisualDensity.compact,
                 onPressed: onPrompts,
                 icon: Icon(Icons.bookmark_border,
-                    size: 20, color: Colors.white70),
+                    size: 20, color: Ink.ink70),
               ),
             Expanded(
               child: TextField(
@@ -6210,12 +7062,12 @@ class Composer extends StatelessWidget {
                 onSubmitted: (String _) => onSend(),
                 minLines: 1,
                 maxLines: 5,
-                style: TextStyle(color: Colors.white, fontSize: 15),
+                style: TextStyle(color: Ink.ink, fontSize: 15),
                 decoration: InputDecoration(
                   isDense: true,
                   border: InputBorder.none,
                   hintText: l.t('اكتب سؤالك…', 'Type your question…'),
-                  hintStyle: TextStyle(color: Colors.white38),
+                  hintStyle: TextStyle(color: Ink.ink38),
                 ),
               ),
             ),
@@ -6227,7 +7079,7 @@ class Composer extends StatelessWidget {
               onPressed: busy ? onStop : onSend,
               icon: Icon(
                 busy ? Icons.stop_circle_outlined : Icons.send,
-                color: busy ? Colors.white : Colors.white,
+                color: busy ? Ink.ink : Ink.ink,
               ),
             ),
           ],
@@ -6327,7 +7179,7 @@ class ChatsSheet extends StatelessWidget {
           Divider(height: 1),
           if (chats.isEmpty)
             ListTile(
-              leading: Icon(Icons.history, color: Colors.white38),
+              leading: Icon(Icons.history, color: Ink.ink38),
               title: Text(l.t('مفيش محادثات محفوظة لسه', 'No saved chats yet')),
             ),
           for (final Chat chat in chats)
@@ -6387,7 +7239,7 @@ class PersonasSheet extends StatelessWidget {
                 persona.icon,
                 color: persona.id == state.persona.id
                     ? scheme.primary
-                    : Colors.white54,
+                    : Ink.ink54,
               ),
               title: Text(persona.label),
               subtitle: Text(
@@ -6525,7 +7377,7 @@ class _MemoryScreenState extends State<MemoryScreen> {
         children: <Widget>[
           Text(
             l.t('اللي بتكتبه هنا بيتبعت مع كل رسالة، فالمساعد بيفضل فاكرك.', 'What you write here is sent with every message, so Jostarika keeps remembering you.'),
-            style: TextStyle(color: Colors.white54, fontSize: 13),
+            style: TextStyle(color: Ink.ink54, fontSize: 13),
           ),
           SizedBox(height: 16),
           TextField(
@@ -6635,7 +7487,7 @@ class PromptsSheet extends StatelessWidget {
           ),
           if (prompts.isEmpty)
             ListTile(
-              leading: Icon(Icons.bookmark_border, color: Colors.white38),
+              leading: Icon(Icons.bookmark_border, color: Ink.ink38),
               title: Text(l.t('مفيش طلبات محفوظة لسه', 'No saved prompts yet')),
             ),
           for (int index = 0; index < prompts.length; index++)
@@ -6756,7 +7608,7 @@ class ModelsSheet extends StatelessWidget {
             leading: Icon(Icons.info_outline),
             title: Text(l.t('الرسايل بتمر على سيرفر المزوّد', 'Messages go through the provider')),
             subtitle: Text(
-              l.t('المزوّد المجاني طرف تالت بيشوف رسايلك. مفتاحك بيروح لمزوّده بس. لو المفتاح مرفوض أو اسم الموديل غلط، التطبيق بيوقف ويقولك السبب ومبيبعتش رسالتك لحد تاني. التحويل للمزوّدين المجانيين (Pollinations ثم APIAIFree ثم StoneCH) بيحصل بس لو الشبكة أو سيرفر المزوّد وقع. متبعتش حاجة خاصة لو مش مرتاح.', 'The free provider is a third party that sees your messages. Your key goes only to its own provider. If the key is rejected or the model id is wrong, the app stops and tells you why; your message is not sent anywhere else. Falling back to free providers (Pollinations, then APIAIFree, then StoneCH) happens only when the network or the provider server is down. Do not send anything private if that bothers you.'),
+              l.t('المزوّد المجاني طرف تالت بيشوف رسايلك. مفتاحك بيروح لمزوّده بس. لو المفتاح مرفوض أو اسم الموديل غلط، التطبيق بيوقف ويقولك السبب ومبيبعتش رسالتك لحد تاني. التحويل للمزوّدين المجانيين (APIAIFree ثم Pollinations ثم StoneCH) بيحصل بس لو الشبكة أو سيرفر المزوّد وقع. متبعتش حاجة خاصة لو مش مرتاح.', 'The free provider is a third party that sees your messages. Your key goes only to its own provider. If the key is rejected or the model id is wrong, the app stops and tells you why; your message is not sent anywhere else. Falling back to free providers (APIAIFree, then Pollinations, then StoneCH) happens only when the network or the provider server is down. Do not send anything private if that bothers you.'),
             ),
           ),
         ],
@@ -6791,7 +7643,7 @@ class ModelRow extends StatelessWidget {
       onTap: onTap,
       leading: Icon(
         active ? Icons.check_circle : Icons.radio_button_unchecked,
-        color: active ? scheme.primary : Colors.white38,
+        color: active ? scheme.primary : Ink.ink38,
       ),
       title: Row(
         children: <Widget>[
@@ -6809,13 +7661,13 @@ class ModelRow extends StatelessWidget {
           Container(
             padding: EdgeInsets.symmetric(horizontal: 8, vertical: 2),
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.10),
+              color: Ink.ink.withValues(alpha: 0.10),
               borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.white24),
+              border: Border.all(color: Ink.hairline),
             ),
             child: Text(
               badge,
-              style: TextStyle(fontSize: 11, color: Colors.white70),
+              style: TextStyle(fontSize: 11, color: Ink.ink70),
             ),
           ),
         ],
@@ -6955,7 +7807,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
                   vendor.id == _vendor.id
                       ? Icons.check_circle
                       : Icons.radio_button_unchecked,
-                  color: vendor.id == _vendor.id ? Colors.white : Colors.white38,
+                  color: vendor.id == _vendor.id ? Ink.ink : Ink.ink38,
                 ),
                 title: Text(vendor.label),
                 subtitle: vendor.defaultModel.isEmpty
@@ -7111,7 +7963,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
         children: <Widget>[
           Container(
             decoration: BoxDecoration(
-              border: Border.all(color: Colors.white24),
+              border: Border.all(color: Ink.hairline),
               borderRadius: BorderRadius.circular(6),
             ),
             child: ListTile(
@@ -7127,7 +7979,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
           if (_vendor.models.isNotEmpty) ...<Widget>[
             Text(
               l.t('موديلات مقترحة', 'Suggested models'),
-              style: const TextStyle(color: Colors.white54, fontSize: 12),
+              style: const TextStyle(color: Ink.ink54, fontSize: 12),
             ),
             const SizedBox(height: 6),
             Wrap(
@@ -7185,7 +8037,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
             const SizedBox(height: 8),
             Row(
               children: <Widget>[
-                Icon(Icons.info_outline, size: 16, color: Colors.amberAccent),
+                Icon(Icons.info_outline, size: 16, color: Ink.ink),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -7196,7 +8048,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
                     key: const Key('keyShapeHint'),
                     style: const TextStyle(
                       fontSize: 12,
-                      color: Colors.amberAccent,
+                      color: Ink.ink,
                     ),
                   ),
                 ),
@@ -7230,7 +8082,7 @@ class _AddModelScreenState extends State<AddModelScreen> {
             const SizedBox(height: 12),
             Text(
               l.t('رد النموذج: $_tested', 'Model replied: $_tested'),
-              style: const TextStyle(color: Colors.greenAccent, fontSize: 13),
+              style: const TextStyle(color: Ink.ink70, fontSize: 13),
             ),
           ],
           const SizedBox(height: 16),
@@ -7287,16 +8139,16 @@ class _AddModelScreenState extends State<AddModelScreen> {
               'المفتاح بيتخزن مشفّر في التخزين الآمن بالجهاز، وبيتبعت بـHTTPS لمزوّده بس.',
               'The key is kept encrypted in the device secure storage and sent over HTTPS to its own provider only.',
             ),
-            style: const TextStyle(fontSize: 12, color: Colors.white54),
+            style: const TextStyle(fontSize: 12, color: Ink.ink54),
           ),
           const SizedBox(height: 8),
           Text(
             l.t(
-              'تنبيه: مفتاحك بيتبعت لمزوّده بس. لو المفتاح اترفض أو اسم الموديل غلط، التطبيق بيوقف ويقولك السبب. التحويل لمزوّدين مجانيين تانيين (Pollinations ثم APIAIFree ثم StoneCH) بيحصل بس لو الشبكة أو سيرفر المزوّد وقع.',
-              'Note: your key goes only to its own provider. If the key is rejected or the model id is wrong, the app stops and tells you why. Falling back to other free providers (Pollinations, then APIAIFree, then StoneCH) happens only when the network or the provider server is down.',
+              'تنبيه: مفتاحك بيتبعت لمزوّده بس. لو المفتاح اترفض أو اسم الموديل غلط، التطبيق بيوقف ويقولك السبب. التحويل لمزوّدين مجانيين تانيين (APIAIFree ثم Pollinations ثم StoneCH) بيحصل بس لو الشبكة أو سيرفر المزوّد وقع.',
+              'Note: your key goes only to its own provider. If the key is rejected or the model id is wrong, the app stops and tells you why. Falling back to other free providers (APIAIFree, then Pollinations, then StoneCH) happens only when the network or the provider server is down.',
             ),
             key: const Key('fallbackNote'),
-            style: const TextStyle(fontSize: 12, color: Colors.white54),
+            style: const TextStyle(fontSize: 12, color: Ink.ink54),
           ),
         ],
       ),
@@ -7360,10 +8212,10 @@ class SettingsScreen extends StatelessWidget {
               title: Text(l.t('الصوت', 'Voice')),
               subtitle: Text(
                 l.t(
-                  'السرعة ${settings.rate.toStringAsFixed(2)} · '
-                      'الحدّة ${settings.pitch.toStringAsFixed(1)}',
-                  'Speed ${settings.rate.toStringAsFixed(2)} · '
-                      'Pitch ${settings.pitch.toStringAsFixed(1)}',
+                  'النبرة: ${settings.tone.label} · '
+                      'سرعة ${settings.rate.toStringAsFixed(2)}',
+                  'Tone: ${settings.tone.en} · '
+                      'speed ${settings.rate.toStringAsFixed(2)}',
                 ),
               ),
               onTap: () => _push(
@@ -7551,6 +8403,9 @@ class _AuthScreenState extends State<AuthScreen> {
   bool _show = false;
   String? _error;
 
+  /// تفاصيل المشكلة، بنفس الشكل اللي في الشات والنماذج.
+  KeyRejection? _problem;
+
   @override
   void dispose() {
     if (widget.auth == null) _auth.close();
@@ -7569,6 +8424,7 @@ class _AuthScreenState extends State<AuthScreen> {
     setState(() {
       _busy = true;
       _error = null;
+      _problem = null;
     });
     try {
       final AuthSession session = _create
@@ -7584,6 +8440,7 @@ class _AuthScreenState extends State<AuthScreen> {
       if (!mounted) return;
       setState(() {
         _error = error.message;
+        _problem = problemFor(error);
         _busy = false;
       });
     } catch (_) {
@@ -7593,6 +8450,7 @@ class _AuthScreenState extends State<AuthScreen> {
           'مقدرتش أدخل دلوقتي. جرّب تاني.',
           'Could not sign in right now. Try again.',
         );
+        _problem = const KeyRejection(KeyRejectReason.network);
         _busy = false;
       });
     }
@@ -7617,7 +8475,7 @@ class _AuthScreenState extends State<AuthScreen> {
               Text(
                 kName,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.bold),
+                style: const TextStyle(color: Ink.ink, fontSize: 28, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 20),
               if (!_auth.configured)
@@ -7635,7 +8493,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   _create ? l.t('إنشاء حساب', 'Create account') : l.t('تسجيل الدخول', 'Sign in'),
                   key: const Key('authTitle'),
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white, fontSize: 20),
+                  style: const TextStyle(color: Ink.ink, fontSize: 20),
                 ),
                 const SizedBox(height: 16),
                 TextField(
@@ -7699,10 +8557,19 @@ class _AuthScreenState extends State<AuthScreen> {
                         : (_create ? l.t('أنشئ الحساب', 'Create account') : l.t('ادخل', 'Sign in')),
                   ),
                 ),
-                if (_error != null)
+                if (_problem != null)
                   Padding(
                     padding: const EdgeInsets.only(top: 12),
-                    child: Text(_error!, key: const Key('authError'), textAlign: TextAlign.center, style: TextStyle(color: scheme.error)),
+                    child: KeyRejectCard(
+                      rejection: _problem!,
+                      onOpenModels: () {},
+                      modelsLabel: l.t('تمام', 'OK'),
+                    ),
+                  )
+                else if (_error != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 12),
+                    child: Text(_error!, key: const Key('authError'), textAlign: TextAlign.center, style: const TextStyle(fontSize: 12)),
                   ),
                 const SizedBox(height: 8),
                 OutlinedButton(
@@ -7729,7 +8596,7 @@ class _AuthScreenState extends State<AuthScreen> {
                   ),
                   key: const Key('authNote'),
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white54, fontSize: 11, height: 1.5),
+                  style: const TextStyle(color: Ink.ink54, fontSize: 11, height: 1.5),
                 ),
               ],
               const SizedBox(height: 4),
@@ -7783,7 +8650,7 @@ class LocalDataScreen extends StatelessWidget {
                   ),
                   key: const Key('localNote'),
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white, fontSize: 16, height: 1.5),
+                  style: const TextStyle(color: Ink.ink, fontSize: 16, height: 1.5),
                 ),
                 const SizedBox(height: 10),
                 Text(
@@ -7792,7 +8659,7 @@ class LocalDataScreen extends StatelessWidget {
                     'Nothing gets deleted either way. If you leave them, they stay on the phone on their own and will not show in this account.',
                   ),
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white54, fontSize: 12, height: 1.5),
+                  style: const TextStyle(color: Ink.ink54, fontSize: 12, height: 1.5),
                 ),
                 const SizedBox(height: 20),
                 FilledButton(
@@ -7853,12 +8720,12 @@ class AboutSignInScreen extends StatelessWidget {
                 children: <Widget>[
                   const Padding(
                     padding: EdgeInsets.only(top: 6, left: 10, right: 10),
-                    child: Icon(Icons.circle, size: 7, color: Colors.white38),
+                    child: Icon(Icons.circle, size: 7, color: Ink.ink38),
                   ),
                   Expanded(
                     child: Text(
                       l.t(point[0], point[1]),
-                      style: const TextStyle(color: Colors.white, fontSize: 14, height: 1.6),
+                      style: const TextStyle(color: Ink.ink, fontSize: 14, height: 1.6),
                     ),
                   ),
                 ],
@@ -7933,20 +8800,20 @@ class _ProfileScreenState extends State<ProfileScreen> {
               Text(
                 kName,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white, fontSize: 26, fontWeight: FontWeight.bold),
+                style: const TextStyle(color: Ink.ink, fontSize: 26, fontWeight: FontWeight.bold),
               ),
               const SizedBox(height: 28),
               Text(
                 l.t('قبل ما نبدأ', 'Before we start'),
                 key: const Key('profileTitle'),
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white, fontSize: 20),
+                style: const TextStyle(color: Ink.ink, fontSize: 20),
               ),
               const SizedBox(height: 8),
               Text(
                 l.t('اسمك إيه؟ عشان Jostarika يعرف ينادي عليك.', 'What should Jostarika call you?'),
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.5),
+                style: const TextStyle(color: Ink.ink70, fontSize: 13, height: 1.5),
               ),
               const SizedBox(height: 20),
               TextField(
@@ -7962,7 +8829,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               const SizedBox(height: 24),
               Text(
                 l.t('صيغة الكلام (اختياري)', 'Form of address (optional)'),
-                style: const TextStyle(color: Colors.white70, fontSize: 13),
+                style: const TextStyle(color: Ink.ink70, fontSize: 13),
               ),
               const SizedBox(height: 8),
               Wrap(
@@ -7996,9 +8863,84 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
                 key: const Key('profileNote'),
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Colors.white54, fontSize: 11, height: 1.5),
+                style: const TextStyle(color: Ink.ink54, fontSize: 11, height: 1.5),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// كبسولة زجاجية صغيرة بتتحط فوق الصورة.
+class _GlassCapsule extends StatelessWidget {
+  const _GlassCapsule({
+    super.key,
+    required this.icon,
+    required this.label,
+    this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+        child: InkWell(
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: Ink.paper.withValues(alpha: 0.78),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Ink.hairline),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Icon(icon, size: 14),
+                const SizedBox(width: 5),
+                Text(label, style: const TextStyle(fontSize: 12)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// الصورة بحجم كامل: تقدر تزوّم بإيدك، وتقفل بالضغط على الصورة أو السهم.
+class FullImageViewer extends StatelessWidget {
+  const FullImageViewer({super.key, required this.bytes});
+
+  final Uint8List bytes;
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Ink.paper,
+      appBar: AppBar(
+        leading: IconButton(
+          key: const Key('closeFullImage'),
+          icon: const Icon(Icons.close),
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+        title: Text(l.t('الصورة', 'Image')),
+      ),
+      body: GestureDetector(
+        onTap: () => Navigator.of(context).pop(),
+        child: InteractiveViewer(
+          minScale: 0.8,
+          maxScale: 5,
+          child: Center(
+            child: Image.memory(bytes, key: const Key('fullImage'), fit: BoxFit.contain),
           ),
         ),
       ),
@@ -8032,11 +8974,21 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
   String? _info;
   Uint8List? _image;
 
+  /// آخر وصف نجح، والتعديل بيتبني عليه.
+  String _lastPrompt = '';
+
+  /// تفاصيل أي مشكلة، عشان المستخدم يشوف السبب واللي يعمله.
+  KeyRejection? _problem;
+
   /// الموديل الشغال في الشات. توليد الصور بيمشي على مزوّده ومفتاحه.
   Model? get _active => widget.state.settings.active;
 
-  /// المزوّد الشغال بيعمل صور؟ (المجاني وموديلات النص: لأ)
-  bool get _can => widget.state.settings.activeCanGenerateImages;
+  /// بيعمل صور؟ مفتاح OpenAI/Gemini، أو المجاني من غير مفتاح.
+  bool get _can =>
+      widget.state.settings.activeCanGenerateImages ||
+      widget.state.settings.usingFree;
+
+  bool get _free => widget.state.settings.usingFree;
 
   String get _label => _active?.vendor.label ?? widget.state.settings.label;
 
@@ -8073,44 +9025,156 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
     super.dispose();
   }
 
-  Future<void> _generate() async {
+  Future<void> _generate({String? extra}) async {
     final Model? account = _active;
-    if (account == null || !_can) {
+    if (!_can) {
       // الرسالة دي هي نفسها اللي ظاهرة فوق؛ مش بنبعت طلب فاشل.
       setState(() => _error = kNoImageGenMessage(_label));
       return;
     }
     if (_busy) return;
+    final String base = _lastPrompt.trim().isEmpty
+        ? _prompt.text.trim()
+        : _lastPrompt.trim();
+    final String prompt = extra == null || extra.trim().isEmpty
+        ? _prompt.text.trim()
+        : '$base، ${extra.trim()}';
+    if (prompt.isEmpty) {
+      setState(
+        () => _error = l.t('اكتب وصف للصورة الأول.', 'Describe the image first.'),
+      );
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;
+      _problem = null;
       _info = null;
     });
     try {
-      final Uint8List bytes = await _api.generateImage(
-        account: account,
-        prompt: _prompt.text,
-        imageModel: _model.text,
-        size: _size,
-      );
+      final Uint8List bytes = _free
+          ? await _api.generateFreeImage(prompt: prompt, size: _size)
+          : await _api.generateImage(
+              account: account!,
+              prompt: prompt,
+              imageModel: _model.text,
+              size: _size,
+            );
       if (!mounted) return;
       setState(() {
         _image = bytes;
+        _lastPrompt = prompt;
         _busy = false;
+        _info = l.t(
+          'الصورة جاهزة. دوس عليها تشوفها بحجم كامل، أو «تعديل» تكمل عليها.',
+          'The image is ready. Tap it to see it full size, or use Edit to build on it.',
+        );
       });
     } on AppError catch (error) {
       if (!mounted) return;
       setState(() {
         _error = error.message;
+        _problem = problemFor(error);
         _busy = false;
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _error = l.t('حصلت مشكلة مش متوقعة. جرّب تاني.', 'Something unexpected happened. Try again.');
+        _problem = const KeyRejection(KeyRejectReason.unknown);
         _busy = false;
       });
     }
+  }
+
+  /// تعديل: بيكتب وصف إضافي، والطلب الجديد بيبني على الوصف القديم.
+  Future<void> _edit() async {
+    final TextEditingController extra = TextEditingController();
+    final String? text = await showDialog<String>(
+      context: context,
+      builder: (BuildContext context) => AlertDialog(
+        title: Text(l.t('عدّل الصورة', 'Edit the image')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              l.t(
+                'الوصف الحالي: ${_lastPrompt.isEmpty ? _prompt.text : _lastPrompt}',
+                'Current description: ${_lastPrompt.isEmpty ? _prompt.text : _lastPrompt}',
+              ),
+              style: const TextStyle(fontSize: 12, color: Ink.ink54, height: 1.5),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('editExtra'),
+              controller: extra,
+              autofocus: true,
+              minLines: 1,
+              maxLines: 3,
+              decoration: InputDecoration(
+                border: const OutlineInputBorder(),
+                labelText: l.t('إيه اللي تغيّر؟', 'What should change?'),
+                hintText: l.t('خليها بالليل، ألوان أهدى…', 'Make it night, calmer colors…'),
+              ),
+            ),
+          ],
+        ),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(l.t('إلغاء', 'Cancel')),
+          ),
+          FilledButton(
+            key: const Key('editRegenerate'),
+            onPressed: () => Navigator.of(context).pop(extra.text),
+            child: Text(l.t('عيد التوليد', 'Generate again')),
+          ),
+        ],
+      ),
+    );
+    extra.dispose();
+    if (text == null || text.trim().isEmpty) return;
+    await _generate(extra: text);
+  }
+
+  /// حفظ فعلي في تخزين التطبيق على الموبايل، مش مشاركة بس.
+  Future<void> _saveToPhone() async {
+    final Uint8List? bytes = _image;
+    if (bytes == null) return;
+    try {
+      final String path = await saveImageToPhone(
+        bytes,
+        'jostarika-${DateTime.now().millisecondsSinceEpoch}.png',
+      );
+      if (!mounted) return;
+      setState(() => _info = l.t('اتحفظت في: $path', 'Saved to: $path'));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(l.t('الصورة اتحفظت على الموبايل.', 'The image is saved on the phone.'))),
+      );
+    } on AppError catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _problem = problemFor(error);
+        _error = error.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = l.t('مقدرتش أحفظ الصورة.', 'Could not save the image.');
+        _problem = const KeyRejection(KeyRejectReason.unknown);
+      });
+    }
+  }
+
+  void _openFullSize() {
+    final Uint8List? bytes = _image;
+    if (bytes == null) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) => FullImageViewer(bytes: bytes),
+      ),
+    );
   }
 
   Future<void> _download() async {
@@ -8149,30 +9213,35 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
           Container(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.06),
+              color: Ink.ink.withValues(alpha: 0.06),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Colors.white24),
+              border: Border.all(color: Ink.hairline),
             ),
             child: Row(
               children: <Widget>[
                 Icon(
                   _can ? Icons.check_circle_outline : Icons.block,
                   size: 18,
-                  color: _can ? Colors.greenAccent : scheme.error,
+                  color: _can ? scheme.onSurface : scheme.onSurface,
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     _can
-                        ? l.t(
-                            'بيولّد بمفتاح $_label · ${_active?.model ?? ''}',
-                            'Generates with the $_label key · ${_active?.model ?? ''}',
-                          )
+                        ? (_free
+                            ? l.t(
+                                'بيولّد من غير مفتاح على «المجاني» (Pollinations)',
+                                'Generates with no key on Free (Pollinations)',
+                              )
+                            : l.t(
+                                'بيولّد بمفتاح $_label · ${_active?.model ?? ''}',
+                                'Generates with the $_label key · ${_active?.model ?? ''}',
+                              ))
                         : kNoImageGenMessage(_label),
                     key: const Key('imageCapability'),
                     style: TextStyle(
                       fontSize: 12,
-                      color: _can ? Colors.white70 : scheme.error,
+                      color: _can ? Ink.ink70 : scheme.error,
                     ),
                   ),
                 ),
@@ -8200,7 +9269,7 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
               'The description goes to the active provider with your key. The service is paid on your usage there (not free) and no other provider receives anything. Image models may need enabling or verification in the provider console.',
             ),
             key: const Key('imageGenNote'),
-            style: const TextStyle(fontSize: 12, color: Colors.white60),
+            style: const TextStyle(fontSize: 12, color: Ink.ink60),
           ),
           const SizedBox(height: 12),
           TextField(
@@ -8217,7 +9286,7 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
           TextField(
             key: const Key('imageModel'),
             controller: _model,
-            enabled: _can,
+            enabled: _can && !_free,
             textDirection: TextDirection.ltr,
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
@@ -8264,31 +9333,79 @@ class _ImageGenScreenState extends State<ImageGenScreen> {
                   'The button stays disabled until you pick a model from a provider that generates images (OpenAI or Google Gemini).',
                 ),
                 key: const Key('imageGenDisabled'),
-                style: const TextStyle(fontSize: 12, color: Colors.white54),
+                style: const TextStyle(fontSize: 12, color: Ink.ink54),
               ),
             ),
-          if (_error != null)
+          if (_problem != null)
             Padding(
               padding: const EdgeInsets.only(top: 12),
-              child: Text(_error!, key: const Key('imageError'), style: TextStyle(color: scheme.error)),
+              child: KeyRejectCard(
+                rejection: _problem!,
+                onOpenModels: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute<void>(
+                    builder: (BuildContext context) =>
+                        AddModelScreen(state: widget.state),
+                  ),
+                ),
+                modelsLabel: l.t('افتح النماذج', 'Open Models'),
+              ),
+            )
+          else if (_error != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 12),
+              child: Text(_error!, key: const Key('imageError'), style: const TextStyle(fontSize: 12)),
             ),
           if (_image != null) ...<Widget>[
             const SizedBox(height: 16),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(14),
-              child: Image.memory(_image!, key: const Key('generatedImage'), fit: BoxFit.contain),
+            Stack(
+              children: <Widget>[
+                GestureDetector(
+                  key: const Key('openFullImage'),
+                  onTap: _openFullSize,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Image.memory(
+                      _image!,
+                      key: const Key('generatedImage'),
+                      fit: BoxFit.contain,
+                    ),
+                  ),
+                ),
+                // كبسولتين فوق الصورة: تعديل وحفظ.
+                PositionedDirectional(
+                  top: 8,
+                  start: 8,
+                  child: Row(
+                    children: <Widget>[
+                      _GlassCapsule(
+                        key: const Key('editImage'),
+                        icon: Icons.tune,
+                        label: l.t('تعديل', 'Edit'),
+                        onTap: _busy ? null : _edit,
+                      ),
+                      const SizedBox(width: 6),
+                      _GlassCapsule(
+                        key: const Key('saveImage'),
+                        icon: Icons.save_alt,
+                        label: l.t('حفظ', 'Save'),
+                        onTap: _busy ? null : _saveToPhone,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
             const SizedBox(height: 12),
             OutlinedButton.icon(
               key: const Key('downloadImage'),
               onPressed: _download,
-              icon: const Icon(Icons.download_outlined),
-              label: Text(l.t('نزّل / شارك', 'Download / share')),
+              icon: const Icon(Icons.ios_share),
+              label: Text(l.t('شارك', 'Share')),
             ),
             if (_info != null)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
-                child: Text(_info!, style: const TextStyle(fontSize: 12, color: Colors.white60)),
+                child: Text(_info!, style: const TextStyle(fontSize: 12, color: Ink.ink60)),
               ),
           ],
         ],
@@ -8383,7 +9500,7 @@ class _InstructionScreenState extends State<InstructionScreen> {
           Text(
             'ده النص اللي بيتبعت مع كل رسالة قبل كلامك. عدّله زي ما تحب، '
             'ومحتاجش build.',
-            style: TextStyle(color: Colors.white54, fontSize: 13),
+            style: TextStyle(color: Ink.ink54, fontSize: 13),
           ),
           SizedBox(height: 16),
           TextField(
@@ -8411,7 +9528,7 @@ class _InstructionScreenState extends State<InstructionScreen> {
   }
 }
 
-/// سرعة وحدّة الصوت، واختيار الصوت.
+/// النبرات والصوت: عشر نبرات، وسماع تجربة لكل واحدة، واختيار صوت الجهاز.
 class VoiceScreen extends StatefulWidget {
   const VoiceScreen({super.key, required this.state, this.voice});
 
@@ -8430,11 +9547,16 @@ class _VoiceScreenState extends State<VoiceScreen> {
     if (widget.voice == null) unawaited(_voice.dispose());
     super.dispose();
   }
+
+  late String _toneId = widget.state.settings.toneId;
   late double _rate = widget.state.settings.rate;
   late double _pitch = widget.state.settings.pitch;
   late String _name = widget.state.settings.voiceName;
-  List<String> _voices = <String>[];
+  List<VoiceInfo> _voices = <VoiceInfo>[];
   bool _loading = true;
+  String? _playing;
+
+  static const String _sample = 'أهلاً يا يوسف، أنا Jostarika. الصوت ده مناسب؟';
 
   @override
   void initState() {
@@ -8443,7 +9565,7 @@ class _VoiceScreenState extends State<VoiceScreen> {
   }
 
   Future<void> _load() async {
-    final List<String> list = await _voice.voices();
+    final List<VoiceInfo> list = await _voice.voices();
     if (!mounted) return;
     setState(() {
       _voices = list;
@@ -8451,49 +9573,134 @@ class _VoiceScreenState extends State<VoiceScreen> {
     });
   }
 
+  Future<void> _preview(Tone tone) async {
+    setState(() => _playing = tone.id);
+    await _voice.configure(
+      rate: tone.rate,
+      pitch: tone.pitch,
+      voiceName: _name,
+    );
+    await _voice.speak(_sample);
+    if (!mounted) return;
+    setState(() => _playing = null);
+  }
+
+  Future<void> _previewCurrent() async {
+    setState(() => _playing = 'current');
+    await _voice.configure(rate: _rate, pitch: _pitch, voiceName: _name);
+    await _voice.speak(_sample);
+    if (!mounted) return;
+    setState(() => _playing = null);
+  }
+
+  void _pickTone(Tone tone) {
+    setState(() {
+      _toneId = tone.id;
+      // النبرة بتحط السرعة والحدّة بتاعتها، وبعد كده تقدر تعدّلهم بإيدك.
+      _rate = tone.rate;
+      _pitch = tone.pitch;
+    });
+  }
+
   Future<void> _save() async {
-    await widget.state.setVoice(rate: _rate, pitch: _pitch, voiceName: _name);
+    await widget.state.setVoice(
+      rate: _rate,
+      pitch: _pitch,
+      voiceName: _name,
+      toneId: _toneId,
+    );
     await _voice.configure(rate: _rate, pitch: _pitch, voiceName: _name);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(l.t('إعدادات الصوت اتحفظت.', 'Voice settings saved.'))),
+      SnackBar(content: Text(l.t('النبرة اتحفظت.', 'The tone is saved.'))),
     );
     Navigator.of(context).pop();
   }
 
-  Future<void> _try() async {
-    await _voice.configure(rate: _rate, pitch: _pitch, voiceName: _name);
-    await _voice.speak(l.t('أهلاً، أنا Jostarika. الصوت ده مناسب؟', 'Hi, I am Jostarika. Is this voice okay?'));
-  }
-
   @override
   Widget build(BuildContext context) {
+    final List<Tone> male = kTones.where((Tone t) => t.male).toList();
+    final List<Tone> female = kTones.where((Tone t) => !t.male).toList();
     return Scaffold(
-      appBar: AppBar(title: Text(l.t('الصوت', 'Voice'))),
+      appBar: AppBar(title: Text(l.t('الصوت والنبرة', 'Voice and tone'))),
       body: ListView(
-        padding: EdgeInsets.fromLTRB(16, 12, 16, 24),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
         children: <Widget>[
-          Text(l.t('السرعة ${_rate.toStringAsFixed(2)}', 'Speed ${_rate.toStringAsFixed(2)}')),
-          Slider(
-            value: _rate,
-            min: 0.1,
-            max: 1.0,
-            divisions: 18,
-            label: _rate.toStringAsFixed(2),
-            onChanged: (double value) => setState(() => _rate = value),
+          Text(
+            l.t(
+              'اختار نبرة، واسمعلها تجربة قبل ما تحفظ. النبرة بتتطبق على كل الكلام.',
+              'Pick a tone and hear a sample before you save. It applies to everything the app says.',
+            ),
+            style: const TextStyle(color: Ink.ink54, fontSize: 12, height: 1.6),
           ),
-          Text(l.t('الحدّة ${_pitch.toStringAsFixed(1)}', 'Pitch ${_pitch.toStringAsFixed(1)}')),
-          Slider(
-            value: _pitch,
-            min: 0.5,
-            max: 2.0,
-            divisions: 15,
-            label: _pitch.toStringAsFixed(1),
-            onChanged: (double value) => setState(() => _pitch = value),
+          const SizedBox(height: 12),
+
+          // لو مفيش صوت عربي على الجهاز، لازم المستخدم يعرف بدل ما يسمع كلام غلط.
+          if (!_loading && _voices.isEmpty)
+            Container(
+              key: const Key('noArabicVoice'),
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Ink.ink.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Ink.hairline),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      const Icon(Icons.record_voice_over_outlined, size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          l.t(
+                            'مفيش صوت عربي متسطّب على الجهاز',
+                            'No Arabic voice is installed',
+                          ),
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    l.t(
+                      'عشان الجمل تتقرا صح، نزّل صوت عربي: إعدادات الجهاز ← النظام ← '
+                          'اللغات والإدخال ← تحويل النص لكلام ← تثبيت بيانات الصوت ← عربي. '
+                          'وبعدها ارجع هنا تاني.',
+                      'For sentences to read correctly, install an Arabic voice: '
+                          'device Settings > System > Languages & input > Text-to-speech '
+                          'output > Install voice data > Arabic. Then come back here.',
+                    ),
+                    style: const TextStyle(color: Ink.ink54, fontSize: 12, height: 1.6),
+                  ),
+                ],
+              ),
+            ),
+
+          _toneGroup(l.t('نبرات رجالي', 'Male tones'), male),
+          const SizedBox(height: 10),
+          _toneGroup(l.t('نبرات نسائي', 'Female tones'), female),
+          const SizedBox(height: 6),
+          OutlinedButton.icon(
+            key: const Key('previewTone'),
+            onPressed: _playing == null ? _previewCurrent : null,
+            icon: Icon(_playing == 'current' ? Icons.graphic_eq : Icons.play_arrow),
+            label: Text(l.t('سمّع النبرة المختارة', 'Hear the selected tone')),
           ),
-          SizedBox(height: 8),
+          const Divider(height: 32),
+          Text(
+            l.t('صوت الجهاز', 'Device voice'),
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
           if (_loading)
-            Padding(
+            const Padding(
               padding: EdgeInsets.all(12),
               child: Center(
                 child: SizedBox(
@@ -8503,49 +9710,135 @@ class _VoiceScreenState extends State<VoiceScreen> {
                 ),
               ),
             )
-          else if (_voices.isEmpty)
+          else ...<Widget>[
             ListTile(
-              leading: Icon(Icons.volume_off, color: Colors.white38),
-              title: Text(l.t('مفيش أصوات عربي ظاهرة على الجهاز', 'No Arabic voices found on this device')),
-              subtitle: Text(l.t('هيستخدم الصوت الافتراضي. تقدر تنزّل صوت عربي من إعدادات النظام.', 'The default voice will be used. You can install an Arabic voice from system settings.')),
-            )
-          else
-            Column(
-              children: <Widget>[
-                ListTile(
-                  leading: Icon(
-                    _name.isEmpty
-                        ? Icons.radio_button_checked
-                        : Icons.radio_button_unchecked,
-                  ),
-                  title: Text(l.t('الافتراضي', 'Default')),
-                  onTap: () => setState(() => _name = ''),
-                ),
-                for (final String voice in _voices)
-                  ListTile(
-                    leading: Icon(
-                      _name == voice
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_unchecked,
-                    ),
-                    title: Text(voice, textDirection: TextDirection.ltr),
-                    onTap: () => setState(() => _name = voice),
-                  ),
-              ],
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(
+                _name.isEmpty
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                size: 20,
+              ),
+              title: Text(
+                l.t('أفضل صوت عربي على الجهاز', 'Best Arabic voice on this device'),
+                style: const TextStyle(fontSize: 13),
+              ),
+              onTap: () => setState(() => _name = ''),
             ),
-          SizedBox(height: 12),
-          OutlinedButton.icon(
-            onPressed: _try,
-            icon: Icon(Icons.play_arrow),
-            label: Text(l.t('جرّب الصوت', 'Test voice')),
+            for (final VoiceInfo voice in _voices)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(
+                  _name == voice.name
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
+                  size: 20,
+                ),
+                title: Text(
+                  voice.name,
+                  textDirection: TextDirection.ltr,
+                  style: const TextStyle(fontSize: 13),
+                ),
+                subtitle: Text(
+                  voice.locale,
+                  textDirection: TextDirection.ltr,
+                  style: const TextStyle(fontSize: 11, color: Ink.ink38),
+                ),
+                onTap: () => setState(() => _name = voice.name),
+              ),
+          ],
+          const Divider(height: 32),
+          Text(
+            l.t('تعديل يدوي', 'Fine tuning'),
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
           ),
-          SizedBox(height: 10),
+          const SizedBox(height: 8),
+          Text(
+            l.t('السرعة ${_rate.toStringAsFixed(2)}', 'Speed ${_rate.toStringAsFixed(2)}'),
+            style: const TextStyle(fontSize: 12),
+          ),
+          Slider(
+            value: _rate,
+            min: 0.25,
+            max: 0.9,
+            divisions: 26,
+            label: _rate.toStringAsFixed(2),
+            onChanged: (double value) => setState(() => _rate = value),
+          ),
+          Text(
+            l.t('الحدّة ${_pitch.toStringAsFixed(2)}', 'Pitch ${_pitch.toStringAsFixed(2)}'),
+            style: const TextStyle(fontSize: 12),
+          ),
+          Slider(
+            value: _pitch,
+            min: 0.6,
+            max: 1.4,
+            divisions: 16,
+            label: _pitch.toStringAsFixed(2),
+            onChanged: (double value) => setState(() => _pitch = value),
+          ),
+          const SizedBox(height: 14),
           FilledButton(
+            key: const Key('saveVoice'),
             onPressed: _save,
             child: Text(l.t('احفظ', 'Save')),
           ),
         ],
       ),
+    );
+  }
+
+  Widget _toneGroup(String title, List<Tone> tones) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Text(
+          title,
+          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 2),
+        for (final Tone tone in tones)
+          Container(
+            margin: const EdgeInsets.only(top: 6),
+            decoration: BoxDecoration(
+              color: _toneId == tone.id
+                  ? Ink.ink.withValues(alpha: 0.05)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _toneId == tone.id ? Ink.ink : Ink.hairline,
+              ),
+            ),
+            child: ListTile(
+              key: Key('tone_${tone.id}'),
+              dense: true,
+              onTap: () => _pickTone(tone),
+              leading: Icon(
+                _toneId == tone.id
+                    ? Icons.radio_button_checked
+                    : Icons.radio_button_unchecked,
+                size: 20,
+              ),
+              title: Text(tone.label, style: const TextStyle(fontSize: 13)),
+              subtitle: Text(
+                l.t(
+                  'سرعة ${tone.rate.toStringAsFixed(2)} · حدّة ${tone.pitch.toStringAsFixed(2)}',
+                  'Speed ${tone.rate.toStringAsFixed(2)} · Pitch ${tone.pitch.toStringAsFixed(2)}',
+                ),
+                style: const TextStyle(fontSize: 11, color: Ink.ink38),
+              ),
+              trailing: IconButton(
+                key: Key('preview_${tone.id}'),
+                tooltip: l.t('جرّب', 'Hear it'),
+                onPressed: _playing == null ? () => _preview(tone) : null,
+                icon: Icon(
+                  _playing == tone.id ? Icons.graphic_eq : Icons.play_arrow,
+                  size: 20,
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
@@ -8601,14 +9894,14 @@ class _SearchScreenState extends State<SearchScreen> {
                 ? Center(
                     child: Text(
                       l.t('اكتب كلمة وهتلاقيها في كل محادثاتك', 'Type a word to search all your chats'),
-                      style: TextStyle(color: Colors.white38),
+                      style: TextStyle(color: Ink.ink38),
                     ),
                   )
                 : _hits.isEmpty
                     ? Center(
                         child: Text(
                           l.t('مفيش نتايج', 'No results'),
-                          style: TextStyle(color: Colors.white38),
+                          style: TextStyle(color: Ink.ink38),
                         ),
                       )
                     : ListView.builder(
@@ -8654,6 +9947,9 @@ enum KeyRejectReason {
   wrongUrl,
   blockedRegion,
   verificationNeeded,
+  network,
+  server,
+  unknown,
 }
 
 /// رفض واحد: السبب، ورسالة المزوّد نفسه بعد ما اتشالت منها أي مفاتيح.
@@ -8715,6 +10011,21 @@ class KeyRejection {
           'المفتاح اترفض: الحساب محتاج توثيق قبل ما يشتغل.',
           'The key was rejected: the account needs verification before it works.',
         );
+      case KeyRejectReason.network:
+        return l.t(
+          'مفيش اتصال بالإنترنت، أو الشبكة قطعت قبل ما الطلب يوصل.',
+          'No internet connection, or the network dropped before the request went out.',
+        );
+      case KeyRejectReason.server:
+        return l.t(
+          'سيرفر المزوّد واقع أو بيرجع أخطاء دلوقتي. المشكلة عنده مش عندك.',
+          'The provider server is down or failing right now. The problem is on their side.',
+        );
+      case KeyRejectReason.unknown:
+        return l.t(
+          'المزوّد رفض الطلب لسبب مش واضح من الرسالة.',
+          'The provider refused the request for a reason the message does not make clear.',
+        );
     }
   }
 
@@ -8737,6 +10048,12 @@ class KeyRejection {
         return l.t('البلد مش مدعوم', 'Blocked region');
       case KeyRejectReason.verificationNeeded:
         return l.t('محتاج توثيق', 'Verification needed');
+      case KeyRejectReason.network:
+        return l.t('الشبكة', 'Network');
+      case KeyRejectReason.server:
+        return l.t('سيرفر المزوّد', 'Provider server');
+      case KeyRejectReason.unknown:
+        return l.t('سبب غير واضح', 'Unclear reason');
     }
   }
 
@@ -8782,6 +10099,21 @@ class KeyRejection {
         return l.t(
           'المزوّد عايز يتأكد من صاحب الحساب (تليفون أو هوية أو بطاقة) قبل ما يسمح بالطلبات.',
           'The provider wants to confirm the account owner (phone, ID or card) before allowing requests.',
+        );
+      case KeyRejectReason.network:
+        return l.t(
+          'الطلب مخرجش من الموبايل أصلاً: إما مفيش نت، أو الشبكة قطعت في نص الطلب، أو المزوّد ماردش في الوقت المسموح. رسالتك لسه في المحادثة ومحفوظة، ومفيش حاجة اتبعتت ناقصة.',
+          'The request never left the phone: either there is no connection, the network dropped mid-request, or the provider did not answer in time. Your message is still in the chat and nothing was sent half-way.',
+        );
+      case KeyRejectReason.server:
+        return l.t(
+          'المزوّد نفسه بيرجع خطأ سيرفر (500 أو 502 أو 503). ده مش بسبب مفتاحك ولا رسالتك، وبيتحل عادة في دقايق.',
+          'The provider itself is returning a server error (500, 502 or 503). This is not your key or your message, and it usually clears in minutes.',
+        );
+      case KeyRejectReason.unknown:
+        return l.t(
+          'المزوّد رفض الطلب، ورسالته مش بتقول السبب بشكل واضح. التفاصيل تحت فيها كلام المزوّد زي ما جه.',
+          'The provider refused the request and its message does not say why clearly. The details below show what the provider sent.',
         );
     }
   }
@@ -8894,6 +10226,51 @@ class KeyRejection {
             'Or use a free Gemini key.',
           ),
         ];
+      case KeyRejectReason.network:
+        return <String>[
+          l.t(
+            'اتأكد إن النت شغال، وبعدين ابعت الرسالة تاني (هي لسه في الشات).',
+            'Check that the internet works, then send the message again (it is still in the chat).',
+          ),
+          l.t(
+            'لو النت واصل، جرّب تقفل الواي فاي وتستخدم بيانات الموبايل، أو العكس.',
+            'If the connection is fine, try switching between Wi-Fi and mobile data.',
+          ),
+          l.t(
+            'لو كل حاجة واقعة، المزوّدين المجانيين بيشتغلوا من غير مفتاح: اختار «المجاني» من قايمة النماذج.',
+            'If everything is down, the free providers work without a key: pick Free from the models list.',
+          ),
+        ];
+      case KeyRejectReason.server:
+        return <String>[
+          l.t(
+            'استنى دقيقة وجرّب تاني: التطبيق بيعيد المحاولة لوحده مرتين قبل ما يقولك.',
+            'Wait a minute and try again: the app retries twice on its own before telling you.',
+          ),
+          l.t(
+            'لو السيرفر فضل واقع، بدّل لمزوّد تاني من «النماذج».',
+            'If the server stays down, switch to another provider in Models.',
+          ),
+          l.t(
+            'أو اختار «المجاني» لحد ما يرجع.',
+            'Or pick Free until it comes back.',
+          ),
+        ];
+      case KeyRejectReason.unknown:
+        return <String>[
+          l.t(
+            'اقرا رسالة المزوّد تحت، غالباً فيها السبب.',
+            'Read the provider message below; it usually has the reason.',
+          ),
+          l.t(
+            'جرّب موديل تاني من «النماذج» بنفس المفتاح.',
+            'Try another model in Models with the same key.',
+          ),
+          l.t(
+            'لو كل الموديلات بتعمل نفس الحاجة، جرّب مفتاح جديد أو «المجاني».',
+            'If every model does the same, try a new key or Free.',
+          ),
+        ];
       case KeyRejectReason.verificationNeeded:
         return <String>[
           l.t(
@@ -8937,6 +10314,12 @@ class KeyRejection {
         return Icons.lock_outline;
       case KeyRejectReason.invalidKey:
         return Icons.key_off;
+      case KeyRejectReason.network:
+        return Icons.wifi_off;
+      case KeyRejectReason.server:
+        return Icons.cloud_off;
+      case KeyRejectReason.unknown:
+        return Icons.help_outline;
     }
   }
 }
@@ -9055,6 +10438,19 @@ KeyRejection? keyRejectionFor({
   return null;
 }
 
+/// أي مشكلة، مشاكل المفتاح بس: الشبكة والسيرفر وأي سبب تاني. الشات بيستخدمها
+/// عشان كل خطأ يطلع بنفس الشكل: جملة قصيرة + «التفاصيل» + اللي يتعمل.
+KeyRejection problemFor(AppError error) {
+  final KeyRejection? existing = error.rejection;
+  if (existing != null) return existing;
+  final int? code = error.status;
+  if (code == null) return const KeyRejection(KeyRejectReason.network);
+  if (code >= 500) {
+    return KeyRejection(KeyRejectReason.server, status: code);
+  }
+  return KeyRejection(KeyRejectReason.unknown, status: code);
+}
+
 /// البلوك اللي بيقف في الشات وفي شاشة إضافة النموذج. واحد في المكانين:
 /// جملة قصيرة، «معرفة التفاصيل»، وجوّاها السبب والشرح والخطوات ورسالة
 /// المزوّد، وزرار يودّي على النماذج.
@@ -9075,18 +10471,13 @@ class KeyRejectCard extends StatefulWidget {
 }
 
 class _KeyRejectCardState extends State<KeyRejectCard> {
-  bool _open = false;
-
-  Future<void> _copyKeyLink() async {
-    await Clipboard.setData(const ClipboardData(text: kFreeKeyUrl));
-    if (!mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text(
-          l.t(
-            'رابط مفتاح Gemini المجاني اتنسخ: $kFreeKeyUrl',
-            'Free Gemini key link copied: $kFreeKeyUrl',
-          ),
+  void _openDetails() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (BuildContext context) => ProblemScreen(
+          rejection: widget.rejection,
+          onOpenModels: widget.onOpenModels,
+          modelsLabel: widget.modelsLabel,
         ),
       ),
     );
@@ -9099,26 +10490,25 @@ class _KeyRejectCardState extends State<KeyRejectCard> {
     return Container(
       key: const Key('keyRejectBlock'),
       width: double.infinity,
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      padding: const EdgeInsets.fromLTRB(12, 10, 8, 6),
       decoration: BoxDecoration(
-        color: scheme.error.withValues(alpha: 0.10),
+        color: Ink.ink.withValues(alpha: 0.04),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: scheme.error.withValues(alpha: 0.55)),
+        border: Border.all(color: Ink.hairline),
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Icon(rejection.icon, size: 18, color: scheme.error),
+              Icon(rejection.icon, size: 18, color: scheme.onSurface),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
                   rejection.short,
                   key: const Key('keyRejectShort'),
-                  style: TextStyle(
-                    color: scheme.error,
+                  style: const TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
                     height: 1.5,
@@ -9131,153 +10521,160 @@ class _KeyRejectCardState extends State<KeyRejectCard> {
             alignment: AlignmentDirectional.centerStart,
             child: TextButton.icon(
               key: const Key('keyRejectDetails'),
-              onPressed: () => setState(() => _open = !_open),
-              icon: Icon(
-                _open ? Icons.expand_less : Icons.expand_more,
-                size: 18,
-              ),
+              onPressed: _openDetails,
+              icon: const Icon(Icons.info_outline, size: 16),
               style: TextButton.styleFrom(
                 visualDensity: VisualDensity.compact,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
               ),
               label: Text(
-                _open
-                    ? l.t('اقفل التفاصيل', 'Hide details')
-                    : l.t('معرفة التفاصيل', 'See details'),
+                l.t('التفاصيل', 'Details'),
                 style: const TextStyle(fontSize: 12),
               ),
             ),
           ),
-          if (_open)
+        ],
+      ),
+    );
+  }
+}
+
+/// صفحة التفاصيل: إيه المشكلة بالظبط، وليه حصلت، وإيه اللي تعمله.
+/// نفس الصفحة لكل مشكلة، سواء كانت مفتاح أو رصيد أو موديل أو شبكة.
+class ProblemScreen extends StatelessWidget {
+  const ProblemScreen({
+    super.key,
+    required this.rejection,
+    this.onOpenModels,
+    this.modelsLabel,
+  });
+
+  final KeyRejection rejection;
+  final VoidCallback? onOpenModels;
+  final String? modelsLabel;
+
+  Future<void> _copyKeyLink(BuildContext context) async {
+    await Clipboard.setData(const ClipboardData(text: kFreeKeyUrl));
+    if (!context.mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        content: Text(
+          l.t('الرابط اتنسخ: $kFreeKeyUrl', 'Link copied: $kFreeKeyUrl'),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(l.t('تفاصيل المشكلة', 'What went wrong'))),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 12, 18, 28),
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(rejection.icon, size: 20),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  rejection.short,
+                  style: const TextStyle(fontSize: 14, height: 1.5, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: Ink.ink.withValues(alpha: 0.05),
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Ink.hairline),
+            ),
+            child: Text(
+              l.t('السبب: ${rejection.reasonLabel}', 'Reason: ${rejection.reasonLabel}'),
+              style: const TextStyle(fontSize: 11.5),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            rejection.meaning,
+            style: const TextStyle(fontSize: 13, height: 1.7, color: Ink.ink70),
+          ),
+          const SizedBox(height: 18),
+          Text(
+            l.t('تعمل إيه', 'What to do'),
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 6),
+          for (int i = 0; i < rejection.steps.length; i++)
             Padding(
-              key: const Key('keyRejectDetailsBody'),
-              padding: const EdgeInsets.only(top: 2),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: <Widget>[
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 3,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.08),
-                          borderRadius: BorderRadius.circular(20),
-                          border: Border.all(color: Colors.white24),
-                        ),
-                        child: Text(
-                          l.t(
-                            'السبب: ${rejection.reasonLabel}',
-                            'Reason: ${rejection.reasonLabel}',
-                          ),
-                          key: const Key('keyRejectReason'),
-                          style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 11,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
                   Text(
-                    rejection.meaning,
-                    style: const TextStyle(
-                      color: Colors.white70,
-                      fontSize: 12,
-                      height: 1.6,
-                    ),
+                    '${i + 1}.',
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
                   ),
-                  const SizedBox(height: 8),
-                  Text(
-                    l.t('تعمل إيه:', 'What to do:'),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      rejection.steps[i],
+                      style: const TextStyle(fontSize: 13, height: 1.6, color: Ink.ink70),
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  for (int i = 0; i < rejection.steps.length; i++)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 3),
-                      child: Text(
-                        '${i + 1}. ${rejection.steps[i]}',
-                        style: const TextStyle(
-                          color: Colors.white60,
-                          fontSize: 12,
-                          height: 1.5,
-                        ),
-                      ),
-                    ),
-                  if (rejection.providerMessage.isNotEmpty) ...<Widget>[
-                    const SizedBox(height: 8),
-                    Text(
-                      l.t('رسالة المزوّد:', 'Provider message:'),
-                      style: const TextStyle(
-                        color: Colors.white54,
-                        fontSize: 11,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(8),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.45),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.white12),
-                      ),
-                      child: SelectableText(
-                        rejection.providerMessage,
-                        key: const Key('keyRejectProviderMessage'),
-                        textDirection: TextDirection.ltr,
-                        style: const TextStyle(
-                          color: Colors.white54,
-                          fontSize: 11,
-                          height: 1.4,
-                        ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: <Widget>[
-                      FilledButton.icon(
-                        key: const Key('keyRejectModels'),
-                        onPressed: widget.onOpenModels,
-                        style: FilledButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        icon: const Icon(Icons.tune, size: 16),
-                        label: Text(
-                          widget.modelsLabel ??
-                              l.t('افتح النماذج وصلّح', 'Open Models and fix it'),
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                      if (rejection.freeKeyHelps)
-                        TextButton.icon(
-                          key: const Key('keyRejectFreeKey'),
-                          onPressed: _copyKeyLink,
-                          icon: const Icon(Icons.key, size: 16),
-                          label: Text(
-                            l.t(
-                              'انسخ رابط مفتاح Gemini المجاني',
-                              'Copy the free Gemini key link',
-                            ),
-                            style: const TextStyle(fontSize: 12),
-                          ),
-                        ),
-                    ],
                   ),
                 ],
+              ),
+            ),
+          if (rejection.providerMessage.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 14),
+            Text(
+              l.t('رسالة المزوّد', 'Provider message'),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 4),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: Ink.ink.withValues(alpha: 0.05),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: Ink.hairlineSoft),
+              ),
+              child: SelectableText(
+                rejection.providerMessage,
+                textDirection: TextDirection.ltr,
+                style: const TextStyle(fontSize: 11.5, height: 1.5, color: Ink.ink60),
+              ),
+            ),
+          ],
+          const SizedBox(height: 20),
+          if (rejection.freeKeyHelps)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: OutlinedButton.icon(
+                onPressed: () => _copyKeyLink(context),
+                icon: const Icon(Icons.key, size: 16),
+                label: Text(
+                  l.t('انسخ رابط مفتاح Gemini المجاني', 'Copy the free Gemini key link'),
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ),
+          if (onOpenModels != null &&
+              rejection.reason != KeyRejectReason.network &&
+              rejection.reason != KeyRejectReason.server)
+            FilledButton.icon(
+              onPressed: () {
+                Navigator.of(context).pop();
+                onOpenModels!();
+              },
+              icon: const Icon(Icons.tune, size: 16),
+              label: Text(
+                modelsLabel ?? l.t('افتح النماذج وصلّح', 'Open Models and fix it'),
+                style: const TextStyle(fontSize: 13),
               ),
             ),
         ],
